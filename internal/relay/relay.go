@@ -1,0 +1,225 @@
+// Package relay selects an upstream before acknowledging one HTTP CONNECT.
+// It never parses, buffers for replay, or reissues an application request.
+package relay
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"example.org/lotsman/gate"
+)
+
+type Target struct {
+	Name              string
+	Allowed           func() bool
+	Direct, Alternate gate.Dial
+	Probes            gate.Probes
+}
+type Relay struct {
+	target      Target
+	gate        *gate.Gate
+	slots       chan struct{}
+	mu          sync.Mutex
+	probing     chan struct{}
+	directUntil time.Time
+	retryAfter  time.Time
+	failures    int
+}
+
+func New(t Target) (*Relay, error) {
+	if t.Name == "" || t.Allowed == nil || t.Direct == nil || t.Alternate == nil || t.Probes.Direct == nil || t.Probes.Alternate == nil || t.Probes.Controls[0] == nil || t.Probes.Controls[1] == nil {
+		return nil, errors.New("incomplete relay configuration")
+	}
+	return &Relay{target: t, gate: gate.New(t.Name, t.Allowed), slots: make(chan struct{}, 8)}, nil
+}
+
+// Only count failures while opening a previously confirmed upstream.
+// Never replay a client write or silently choose direct during cooldown.
+func (r *Relay) outcome(ok bool, now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if now.Before(r.retryAfter) {
+		return
+	}
+	if ok {
+		r.failures = 0
+		r.retryAfter = time.Time{}
+		return
+	}
+	if r.failures < 5 {
+		r.failures++
+	}
+	r.directUntil = time.Time{}
+	r.retryAfter = now.Add(time.Second << r.failures)
+	r.gate.Revoke()
+}
+
+// Collapse concurrent browser connections into a single decision.
+// The first failure only starts the comparison. The gate requires two
+// complete, matching rounds from independent connections.
+func (r *Relay) decide(ctx context.Context) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !r.target.Allowed() {
+			return gate.ErrKeep
+		}
+		if r.gate.Active(r.target.Name) {
+			return nil
+		}
+		r.mu.Lock()
+		if time.Now().Before(r.retryAfter) {
+			r.mu.Unlock()
+			return gate.ErrKeep
+		}
+		if time.Now().Before(r.directUntil) {
+			r.mu.Unlock()
+			return nil
+		}
+		if wait := r.probing; wait != nil {
+			r.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-wait:
+				continue
+			}
+		}
+		if r.gate.Active(r.target.Name) {
+			r.mu.Unlock()
+			return nil
+		}
+		wait := make(chan struct{})
+		r.probing = wait
+		r.mu.Unlock()
+		hint := r.target.Probes.Direct(ctx)
+		if hint == gate.EarlyReset || hint == gate.MatchingCutoff {
+			r.gate.Confirm(ctx, r.target.Name, r.target.Probes)
+		}
+		r.mu.Lock()
+		if ctx.Err() == nil && !r.gate.Active(r.target.Name) {
+			r.directUntil = time.Now().Add(5 * time.Second)
+		}
+		r.probing = nil
+		close(wait)
+		r.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (r *Relay) open(ctx context.Context) (net.Conn, error) {
+	if err := r.decide(ctx); err != nil {
+		return nil, err
+	}
+	if !r.target.Allowed() {
+		return nil, gate.ErrKeep
+	}
+	alt := r.gate.Active(r.target.Name)
+	if !alt {
+		r.mu.Lock()
+		directOK := time.Now().Before(r.directUntil) && !time.Now().Before(r.retryAfter)
+		r.mu.Unlock()
+		if !directOK {
+			return nil, gate.ErrKeep
+		}
+	}
+	dial := r.target.Direct
+	if alt {
+		dial = r.target.Alternate
+	}
+	c, err := dial(ctx)
+	if err != nil || c == nil || ctx.Err() != nil || !r.target.Allowed() || (alt && !r.gate.Active(r.target.Name)) {
+		if c != nil {
+			c.Close()
+		}
+		if alt && ctx.Err() == nil && (err != nil || c == nil) && r.target.Allowed() {
+			r.outcome(false, time.Now())
+		}
+		return nil, gate.ErrKeep
+	}
+	if alt {
+		r.outcome(true, time.Now())
+	}
+	return c, nil
+}
+
+// Limit unused tunnels without interrupting an active transfer in either direction.
+type activity struct {
+	src  io.Reader
+	a, b net.Conn
+}
+
+func (s activity) Read(p []byte) (int, error) {
+	n, err := s.src.Read(p)
+	if n > 0 {
+		deadline := time.Now().Add(2 * time.Minute)
+		s.a.SetDeadline(deadline)
+		s.b.SetDeadline(deadline)
+	}
+	return n, err
+}
+
+func (r *Relay) ServeHTTP(w http.ResponseWriter, q *http.Request) {
+	w.Header().Set("Connection", "close")
+	authority := net.JoinHostPort(r.target.Name, "443")
+	if q.Method != http.MethodConnect || q.ProtoMajor != 1 || q.RequestURI != authority || q.Host != authority || q.ContentLength != 0 || len(q.TransferEncoding) != 0 || !r.target.Allowed() {
+		http.Error(w, "denied", http.StatusForbidden)
+		return
+	}
+	h, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "unsupported", http.StatusBadRequest)
+		return
+	}
+	select {
+	case r.slots <- struct{}{}:
+		defer func() { <-r.slots }()
+	default:
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+		return
+	}
+	ctx, cancel := context.WithTimeout(q.Context(), 18*time.Second)
+	defer cancel()
+	upstream, err := r.open(ctx)
+	if err != nil {
+		http.Error(w, "upstream unavailable", http.StatusBadGateway)
+		return
+	}
+	defer upstream.Close()
+	client, rw, err := h.Hijack()
+	if err != nil {
+		return
+	}
+	defer client.Close()
+	deadline := time.Now().Add(2 * time.Minute)
+	if client.SetDeadline(deadline) != nil || upstream.SetDeadline(deadline) != nil {
+		return
+	}
+	if _, err = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		return
+	}
+	if err = rw.Flush(); err != nil {
+		return
+	}
+	// Keep bytes already read by net/http (pipelined TLS hello).
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err := io.Copy(upstream, activity{rw.Reader, client, upstream})
+		if t, ok := upstream.(interface{ CloseWrite() error }); ok && err == nil {
+			t.CloseWrite()
+		} else {
+			upstream.Close()
+		}
+	}()
+	io.Copy(client, activity{upstream, client, upstream})
+	client.Close()
+	upstream.Close()
+	<-done
+}

@@ -1,0 +1,20 @@
+{
+  "luci-app-lotsman": {
+    "description": "View aggregated statistics and change bounded check settings",
+    "read": {
+      "ubus": {
+        "luci.lotsman": [
+          "status"
+        ]
+      }
+    },
+    "write": {
+      "ubus": {
+        "luci.lotsman": [
+          "set_profile",
+          "set_limits"
+        ]
+      }
+    }
+  }
+}

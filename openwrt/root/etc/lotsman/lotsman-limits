@@ -1,0 +1,32 @@
+# Only numeric presets, never source a writable preferences file.
+limits_read(){
+ lm_opts=$(cat lotsman-options 2>/dev/null || :)
+ case "$lm_opts" in
+  [567]:[89]:[01]:[12]:[01]|[567]:10:[01]:[12]:[01]|[567]:12:[01]:[12]:[01]) ;;
+  *) lm_opts=5:8:1:2:1;;
+ esac
+ lm_base=${lm_opts%%:*}
+ lm_tail=${lm_opts#*:}
+ lm_idle=${lm_tail%%:*}
+ lm_tail=${lm_tail#*:}
+ lm_auto=${lm_tail%%:*}
+ lm_tail=${lm_tail#*:}
+ lm_slots=${lm_tail%%:*}
+ lm_compare=${lm_tail#*:}
+}
+limits_apply(){
+ # Only increase patience when the successful pair of controls took longer.
+ case "${LM_EXTRA:-0}" in 0|1|2) ;;*) LM_EXTRA=0;;esac
+ if test "$lm_auto" != 1;then LM_EXTRA=0;fi
+ lm_connect=$((lm_base+LM_EXTRA))
+ lm_stall=$((lm_idle+LM_EXTRA))
+}
+limits_adapt(){
+ LM_EXTRA=0
+ if test "$lm_auto" = 1;then
+  if test "$1" -ge 3000;then LM_EXTRA=2
+  elif test "$1" -ge 1500;then LM_EXTRA=1;fi
+ fi
+ export LM_EXTRA
+ limits_apply
+}

@@ -1,0 +1,7 @@
+# Increase the minimum gap only after evidence. Never accelerate an ambiguous case.
+lotsman_gap(){
+ case "$1" in
+ balanced) case "$2" in 2) minimum=4;;4) minimum=8;;8) minimum=12;;esac;;
+ careful) case "$2" in 2) minimum=8;;4) minimum=12;;8|12) minimum=16;;esac;;
+ esac
+}

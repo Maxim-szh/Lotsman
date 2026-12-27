@@ -1,0 +1,41 @@
+#!/bin/sh
+# Called under the original probe lock. Keep at most 288 five-minute totals.
+set -eu
+umask 077
+D=/tmp/lotsman
+now=$(date +%s)
+case "$1" in
+ confirmed) col=2;;
+ direct) col=3;;
+ dns|dns-retry) col=4;;
+ proxy|retry) col=5;;
+ applied) col=6;;
+ control) col=7;;
+ *) exit 1;;
+esac
+kind=0
+case "${2:-}" in
+ reset|reset-cf) kind=12;;
+ interrupted|partial|truncated|empty-stall|media|media-eof|media-reset) kind=13;;
+ timeout*|transport*|tls-stall*) kind=14;;
+esac
+test -s "$D/lm-since" || echo "$now" >"$D/lm-since"
+file="$D/lm-five"
+test -e "$file" || : >"$file"
+awk -v now="$now" -v col="$col" -v kind="$kind" -v born="${3:-0}" '
+BEGIN{t=int(now/300)}
+NF==14 && $1>t-288 && $1<t {print}
+NF==14 && $1==t{for(i=2;i<=14;i++)v[i]=$i}
+END{
+ v[col]++
+ if(col==2&&kind)v[kind]++
+ if(col==6&&born>0&&born<=now){
+  delta=now-born
+  v[8]++;v[9]+=delta;if(delta>v[10])v[10]=delta
+  if(delta<=15)v[11]++
+ }
+ printf "%d",t
+ for(i=2;i<=14;i++)printf " %.0f",v[i]+0
+ print ""
+}' "$file" >"$file.next"
+mv "$file.next" "$file"
