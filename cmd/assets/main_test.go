@@ -44,3 +44,15 @@ func TestPosterAndLazy(t *testing.T) {
 		t.Fatal("unexpected dependency set", err, out.String())
 	}
 }
+
+func TestResponsiveCDN(t *testing.T) {
+	raw := `<picture><source srcset="https://a.example.net/p.avif 1x, https://b.example.net/p.webp 2x">
+ <img data-srcset="https://c.example.net/p.jpg 300w, https://c.example.net/y.jpg 600w"></picture>
+ <script src="https://d.example.net/loader.mjs"></script>
+ <img src="https://e.example.net/cover.png?signature=discard">
+ <source srcset="data:image/svg+xml,https://f.example.net/p.jpg">`
+	var out strings.Builder
+	if err := extract(strings.NewReader(raw), &out); err != nil || out.String() != "a.example.net\nb.example.net\nc.example.net\nd.example.net\n" {
+		t.Fatal("unexpected candidate list")
+	}
+}

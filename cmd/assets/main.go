@@ -1,93 +1,12 @@
-// Extract a bounded list of public static files from a verified landing page.
-// No network or private browser inputs. Discard parameters and fragments.
 package main
 
 import (
-	"fmt"
-	"golang.org/x/net/html"
+	"example.org/lotsman/internal/assets"
 	"io"
-	"net/url"
 	"os"
-	"regexp"
-	"strings"
 )
 
-var name = regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,62}[.]){1,4}[a-z][a-z0-9-]{0,60}[.][a-z]{2,18}$`)
-var imagePath = regexp.MustCompile(`^/[a-zA-Z0-9_,/-]{1,250}$`)
-var path = regexp.MustCompile("^/[a-zA-Z0-9_./-]{1,250}\\.(js|css|svg|jpg|jpeg|png|webp|woff2)$")
-var sensitive = regexp.MustCompile("(?i)(login|account|auth|token|key=|session|signature|secret|captcha|checkout|tracking|analytics|advert|doubleclick|pixel|telemetry|sponsor|metrics|/ads/)")
-
-// extract writes hostnames only. No path, query or fragment leaves the parser.
-func extract(r io.Reader, w io.Writer) error {
-	z := html.NewTokenizer(io.LimitReader(r, 3000000))
-	z.SetMaxBuf(3000001)
-	seen := map[string]bool{}
-	for i := 0; i < 40000 && len(seen) < 96; i++ {
-		kind := z.Next()
-		if kind == html.ErrorToken {
-			if z.Err() == io.EOF {
-				return nil
-			}
-			return z.Err()
-		}
-		if kind != html.StartTagToken && kind != html.SelfClosingTagToken {
-			continue
-		}
-		tag, more := z.TagName()
-		isImage := string(tag) == "img" || string(tag) == "video"
-		a := "src"
-		switch string(tag) {
-		case "script", "img":
-		case "video":
-			a = "poster"
-		case "link":
-			a = "href"
-		default:
-			continue
-		}
-		var ref, rel, as, lazy string
-		for more {
-			k, v, m := z.TagAttr()
-			more = m
-			switch string(k) {
-			case a:
-				ref = string(v)
-			case "data-src":
-				if string(tag) == "img" {
-					lazy = string(v)
-				}
-			case "rel":
-				rel = strings.ToLower(string(v))
-			case "as":
-				as = string(v)
-			}
-		}
-		if ref == "" || strings.HasPrefix(ref, "data:image/") {
-			ref = lazy
-		}
-		if a == "href" && rel != "stylesheet" && rel != "modulepreload" && !(rel == "preload" && (as == "script" || as == "style" || as == "font" || as == "image")) {
-			continue
-		}
-		if len(ref) > 2048 || !strings.HasPrefix(ref, "https://") {
-			continue
-		}
-		u, e := url.Parse(ref)
-		if e != nil || u.User != nil || u.Host != u.Hostname() || !name.MatchString(u.Host) || strings.Contains(u.Path, "..") || strings.Contains(u.Path, "//") || sensitive.MatchString(u.Host+u.Path) {
-			continue
-		}
-		picture := isImage && imagePath.MatchString(u.EscapedPath())
-		if !picture && !path.MatchString(u.EscapedPath()) {
-			continue
-		}
-		if !seen[u.Host] {
-			if _, err := fmt.Fprintln(w, u.Host); err != nil {
-				return err
-			}
-			seen[u.Host] = true
-		}
-	}
-	return nil
-}
+func extract(r io.Reader, w io.Writer) error { return assets.Extract(r, w) }
 func main() {
 	if len(os.Args) == 3 && os.Args[1] == "-page" {
 		if !validPage(os.Stdin, os.Args[2]) {

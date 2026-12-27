@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -20,6 +21,25 @@ import (
 type lookupFunc func(context.Context, string, string) ([]netip.Addr, error)
 type checkFunc func(context.Context, string, gate.Dial) (bool, gate.Failure)
 type controller struct {
+	cutSlot        chan struct{}
+	dedicated      map[netip.Addr]string
+	cdn            map[string]bool
+	cut            bool
+	pair, assets   bool
+	jobs           chan related
+	discovered     atomic.Uint64
+	checkedRelated atomic.Uint64
+	connectOnly    map[string]bool
+	checks         chan verification
+	flush          chan struct{}
+	routeScope     string
+	persistHistory bool
+	policyFile     string
+	stats          history
+	monitor        bool
+	transport      string
+	settings       atomic.Pointer[options]
+
 	controls          [2]string
 	exclude           []string
 	lookup            lookupFunc
@@ -31,7 +51,7 @@ type controller struct {
 }
 
 func (c *controller) excluded(h string) bool {
-	if !netpath.Hostname(h) || slices.Contains(c.controls[:], h) {
+	if (c.connectOnly != nil && !c.connectOnly[h]) || c.current().Mode == "direct" || !netpath.Hostname(h) || slices.Contains(c.controls[:], h) {
 		return true
 	}
 	for _, suffix := range c.exclude {
@@ -61,7 +81,10 @@ func (c *controller) resolve(ctx context.Context, h string) []netip.Addr {
 
 // TLS probes carry no client data and never issue an application request.
 func checkTLS(ctx context.Context, h string, d gate.Dial) (bool, gate.Failure) {
-	ctx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+	return handshake(ctx, h, d, 3500*time.Millisecond)
+}
+func handshake(parent context.Context, h string, d gate.Dial, budget time.Duration) (bool, gate.Failure) {
+	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
 	conn, err := d(ctx)
 	if err != nil {
@@ -75,26 +98,38 @@ func checkTLS(ctx context.Context, h string, d gate.Dial) (bool, gate.Failure) {
 		return false, gate.Inconclusive
 	}
 	defer conn.Close()
+	// A long TCP dial must not starve the handshake of its own budget.
+	started := time.Now()
 	err = tls.Client(conn, &tls.Config{ServerName: h, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}).HandshakeContext(ctx)
 	if errors.Is(err, syscall.ECONNRESET) {
 		return false, gate.EarlyReset
+	}
+	if parent.Err() == nil && errors.Is(err, context.DeadlineExceeded) && time.Since(started) >= budget*3/4 {
+		return false, gate.TLSStall
 	}
 	return err == nil, gate.Inconclusive
 }
 
 func (c *controller) control(h string) func(context.Context) bool {
-	return func(ctx context.Context) bool {
+	return func(ctx context.Context) (passed bool) {
+		defer func() {
+			if !passed && ctx.Err() == nil {
+				c.stats.Lock()
+				c.stats.total.ControlVeto++
+				c.stats.Unlock()
+			}
+		}()
 		ips := c.resolve(ctx, h)
 		if len(ips) == 0 {
 			return false
 		}
-		ok, _ := c.check(ctx, h, c.direct(ips[0]))
-		return ok
+		a, _ := c.compare(ctx, h, ips)
+		return a.IsValid()
 	}
 }
 
 func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.Relay, error) {
-	// A changed DNS set or destination starts a fresh decision.
+	// New addresses require fresh evidence. A shrinking set may reuse a live backup for the same pin.
 	key := h + "|" + pin.String()
 	for _, ip := range ips {
 		key += "|" + ip.String()
@@ -104,31 +139,88 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 	if r := c.cache[key]; r != nil {
 		return r, nil
 	}
-	direct := func(ctx context.Context) gate.Failure {
-		results := make(chan gate.Failure, len(ips))
-		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		for _, ip := range ips {
-			go func() { _, f := c.check(ctx, h, c.direct(ip)); results <- f }()
+	prefix := h + "|" + pin.String() + "|"
+	for k, previous := range c.cache {
+		if !strings.HasPrefix(k, prefix) || !previous.BackupActive() {
+			continue
 		}
-		var first gate.Failure
-		for i := range ips {
-			f := <-results
-			if f == gate.Inconclusive || i > 0 && f != first {
-				return gate.Inconclusive
+		available := strings.Split(strings.TrimPrefix(k, prefix), "|")
+		all := true
+		for _, a := range ips {
+			if !slices.Contains(available, a.String()) {
+				all = false
+				break
 			}
-			first = f
 		}
-		return first
+		if all {
+			return previous, nil
+		}
+	}
+	var winner atomic.Pointer[netip.Addr]
+	winner.Store(&pin)
+	var successful atomic.Bool
+	direct := func(ctx context.Context) gate.Failure {
+		addr, f := c.compare(ctx, h, ips)
+		if addr.IsValid() && c.verifyCut(ctx, h, ips, pin) {
+			successful.Store(false)
+			return gate.MatchingCutoff
+		}
+		successful.Store(addr.IsValid())
+		if addr.IsValid() {
+			winner.Store(&addr)
+		}
+		return f
 	}
 	alt := c.alternate(pin)
-	same := func(ctx context.Context) bool { return slices.Equal(ips, c.resolve(ctx, h)) }
-	r, err := relay.New(relay.Target{Name: h, Allowed: func() bool { return !c.excluded(h) }, Direct: c.direct(pin),
+	// Removing addresses does not invalidate evidence for a surviving pin.
+	same := func(ctx context.Context) bool {
+		current := c.resolve(ctx, h)
+		ok := subsetWithPin(ips, current, pin)
+		if !ok && ctx.Err() == nil {
+			c.stats.Lock()
+			c.stats.total.DNSVeto++
+			c.stats.Unlock()
+		}
+		return ok
+	}
+	scope := keyOf(c.routeScope + "|" + key)
+	var restore time.Time
+	saved := c.stats.get(h)
+	if saved.Confirmed == scope && saved.Expires > time.Now().Unix() && saved.Expires <= time.Now().Add(retention).Unix() {
+		restore = time.Unix(saved.Expires, 0)
+	}
+	r, err := relay.New(relay.Target{Name: h, RestoreUntil: restore,
+		Suspect: func(ctx context.Context) {
+			if c.pair && ctx.Value(relatedKey{}) == nil {
+				c.enqueuePeer(h)
+			}
+		},
+		Schedule: func(owner *relay.Relay, verify func(context.Context, time.Time) bool) {
+			select {
+			case c.checks <- verification{h, key, scope, owner, verify, pin}:
+			default:
+			}
+		},
+		Failed: func(owner *relay.Relay) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.cache[key] == owner {
+				c.forgetLocked(h)
+			}
+		}, Allowed: func() bool { return !c.excluded(h) },
+		Gap: func(f gate.Failure) time.Duration { return c.current().scale(c.stats.gap(h, f)) },
+		Result: func(f gate.Failure, b bool, d time.Duration) {
+			c.stats.result(h, f, b, d)
+			if successful.Load() {
+				c.stats.update(h, func(e *evidence, n *counts) { e.Reason = "tls_ok"; e.Score = max(0, e.Score-15) })
+			}
+		},
+		Direct: c.observe(h, false, c.choose(ips, &winner)),
 		Alternate: func(ctx context.Context) (net.Conn, error) {
 			if !same(ctx) {
 				return nil, gate.ErrKeep
 			}
-			return alt(ctx)
+			return c.observe(h, true, alt)(ctx)
 		},
 		Probes: gate.Probes{Direct: direct, Controls: [2]func(context.Context) bool{c.control(c.controls[0]), c.control(c.controls[1])},
 			Alternate: func(ctx context.Context) bool {
@@ -136,6 +228,11 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 					return false
 				}
 				ok, _ := c.check(ctx, h, alt)
+				if !ok && ctx.Err() == nil {
+					c.stats.Lock()
+					c.stats.total.BackupVeto++
+					c.stats.Unlock()
+				}
 				return ok
 			}}})
 	if err != nil {

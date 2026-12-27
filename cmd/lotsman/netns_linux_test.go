@@ -31,9 +31,9 @@ func TestNamespace(t *testing.T) {
 	}
 	original := os.Getenv("LOTSMAN_PARENT_NS")
 	if original == "" {
-		ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(t.Context(), 24*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "/proc/self/exe", "-test.run=^TestNamespace$", "-test.timeout=10s", "-test.v")
+		cmd := exec.CommandContext(ctx, "/proc/self/exe", "-test.run=^TestNamespace$", "-test.timeout=21s", "-test.v")
 		cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWNET}
 		cmd.Env = append(os.Environ(), "LOTSMAN_PARENT_NS="+parent)
 		out, e := cmd.CombinedOutput()
@@ -58,6 +58,9 @@ func TestNamespace(t *testing.T) {
 			t.Fatalf("%s: %v %.240s", command, err, out)
 		}
 	}
+	if template := os.Getenv("LOTSMAN_NFT_FIXTURE"); template != "" {
+		run(template, "nft", "-c", "-f", "-")
+	}
 	run("", "ip", "link", "set", "lo", "up")
 	run("", "ip", "addr", "add", "10.0.0.2/32", "dev", "lo")
 	run("", "ip", "addr", "add", ip.String()+"/32", "dev", "lo")
@@ -66,7 +69,13 @@ func TestNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	run("table ip lab {\n chain pre {\n type filter hook prerouting priority mangle; policy accept;\n iifname \"lo\" ip saddr 10.0.0.2 ip daddr "+ip.String()+" tcp dport 443 tproxy to :18082 accept\n }\n}\n", "nft", "-f", "-")
+	run("table ip lotsman {\n set active { type ipv4_addr; flags timeout; }\n chain pre {\n type filter hook prerouting priority mangle; policy accept;\n iifname \"lo\" ip saddr @active ip daddr "+ip.String()+" tcp dport 443 tproxy to :18082 accept\n }\n}\n", "nft", "-f", "-")
+	clientAddr := netip.MustParseAddr("10.0.0.2")
+	stop, err := keepLease(t.Context(), clientAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "verified") }))
 	defer origin.Close()
 	c := fixture(t)
@@ -107,4 +116,32 @@ func TestNamespace(t *testing.T) {
 	if e != nil || string(body) != "verified" {
 		t.Fatal("unexpected response")
 	}
+
+	stop()
+	// A real direct listener must receive fresh connections after shutdown.
+	normal, err := net.Listen("tcp4", ip.String()+":443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer normal.Close()
+	assertDirect := func() {
+		d := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP("10.0.0.2")}, Timeout: time.Second}
+		conn, e := d.Dial("tcp4", normal.Addr().String())
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer conn.Close()
+		normal.(*net.TCPListener).SetDeadline(time.Now().Add(time.Second))
+		peer, e := normal.Accept()
+		if e != nil {
+			t.Fatal("direct path not restored", e)
+		}
+		peer.Close()
+	}
+	assertDirect()
+	if err := lease(clientAddr); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(6500 * time.Millisecond)
+	assertDirect()
 }

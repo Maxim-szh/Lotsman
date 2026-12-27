@@ -65,7 +65,7 @@ func TestHTTPSViaCONNECT(t *testing.T) {
 			t.Error("request failed")
 		}
 	}
-	if posts.Load() != 4 || direct.Load() != 0 || alternate.Load() != 4 || rounds.Load() != 3 {
+	if posts.Load() != 4 || direct.Load() != 0 || alternate.Load() != 4 || rounds.Load() != 2 {
 		t.Fatalf("posts=%d direct=%d tunnels=%d probes=%d", posts.Load(), direct.Load(), alternate.Load(), rounds.Load())
 	}
 	for _, h := range []string{"example.com:80", "othersite.test:443", "127.0.0.1:443"} {

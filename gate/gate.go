@@ -19,7 +19,9 @@ const (
 	Inconclusive Failure = iota
 	EarlyReset
 	MatchingCutoff
-	ConnectTimeout // TCP establishment only, never slow HTTP or TLS
+	ConnectTimeout // TCP establishment only
+	TLSStall       // connected but handshake did not finish
+	MixedTransport // all addresses failed before TLS completion, with different network failures
 )
 
 type Probes struct {
@@ -39,6 +41,7 @@ type Gate struct {
 	now        func() time.Time
 	mu         sync.Mutex
 	generation uint64
+	cause      Failure
 	running    bool
 	until      time.Time
 }
@@ -77,7 +80,7 @@ func round(parent context.Context, p Probes) Failure {
 		case <-ctx.Done():
 			return Inconclusive
 		case f := <-direct:
-			if f != EarlyReset && f != MatchingCutoff && f != ConnectTimeout {
+			if f != MatchingCutoff && !transportFailure(f) {
 				return Inconclusive
 			}
 			cause = f
@@ -96,7 +99,31 @@ func round(parent context.Context, p Probes) Failure {
 func (g *Gate) Confirm(ctx context.Context, h string, p Probes) bool {
 	return g.confirm(ctx, h, p, 2*time.Second)
 }
+
+// ConfirmAfter preserves both independent rounds while bounding scheduling jitter.
+func (g *Gate) ConfirmAfter(ctx context.Context, h string, p Probes, gap time.Duration) bool {
+	return g.confirm(ctx, h, p, min(3*time.Second, max(250*time.Millisecond, gap)))
+}
 func (g *Gate) confirm(ctx context.Context, h string, p Probes, gap time.Duration) bool {
+	return g.compareRounds(ctx, h, p, p, gap)
+}
+
+// ConfirmObserved completes the first round with controls and backup,
+// reusing the direct observation made immediately before this call.
+// The second round and background promotion use fresh sockets.
+func (g *Gate) ConfirmObserved(ctx context.Context, h string, p Probes, gap time.Duration, hint Failure) bool {
+	if p.Direct == nil || ctx.Err() != nil {
+		return false
+	}
+	initial := p
+	initial.Direct = func(context.Context) Failure { return hint }
+	return g.compareRounds(ctx, h, initial, p, min(3*time.Second, max(250*time.Millisecond, gap)))
+}
+func transportFailure(f Failure) bool {
+	return f == EarlyReset || f == TLSStall || f == ConnectTimeout || f == MixedTransport
+}
+
+func (g *Gate) compareRounds(ctx context.Context, h string, initial, p Probes, gap time.Duration) bool {
 	if !g.eligible(h) {
 		return false
 	}
@@ -109,7 +136,7 @@ func (g *Gate) confirm(ctx context.Context, h string, p Probes, gap time.Duratio
 	g.running = true
 	g.mu.Unlock()
 	defer func() { g.mu.Lock(); g.running = false; g.mu.Unlock() }()
-	first := round(ctx, p)
+	first := round(ctx, initial)
 	if first == Inconclusive {
 		return false
 	}
@@ -118,7 +145,32 @@ func (g *Gate) confirm(ctx context.Context, h string, p Probes, gap time.Duratio
 		return false
 	case <-time.After(gap):
 	}
-	if !g.eligible(h) || round(ctx, p) != first || !g.eligible(h) || ctx.Err() != nil {
+	if !g.eligible(h) || ctx.Err() != nil {
+		return false
+	}
+	second := round(ctx, p)
+	if second != first {
+		// A reset and a timeout can alternate on the same connection path.
+		// Permit one tie-break only after two fully validated transport failures.
+		// Never retry ambiguous votes, application cutoffs or failed controls.
+		if !transportFailure(first) || !transportFailure(second) || !g.eligible(h) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(min(gap, 250*time.Millisecond)):
+		}
+		if !g.eligible(h) || ctx.Err() != nil {
+			return false
+		}
+		deciding := round(ctx, p)
+		if deciding != first && deciding != second {
+			return false
+		}
+		first = deciding
+	}
+	if !g.eligible(h) || ctx.Err() != nil {
 		return false
 	}
 	g.mu.Lock()
@@ -126,6 +178,8 @@ func (g *Gate) confirm(ctx context.Context, h string, p Probes, gap time.Duratio
 		g.mu.Unlock()
 		return false
 	}
+	g.generation++
+	g.cause = first
 	g.until = g.now().Add(Lifetime)
 	g.mu.Unlock()
 	return true
