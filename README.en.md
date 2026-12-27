@@ -1,4 +1,4 @@
-![Lotsman](docs/images/lotsman.svg)
+![Lotsman](docs/images/lotsman.webp)
 
 # Adaptive HTTPS routing for OpenWrt and Linux
 

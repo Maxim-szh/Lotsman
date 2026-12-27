@@ -1,4 +1,4 @@
-![Лоцман · Lotsman](docs/images/lotsman.svg)
+![Лоцман · Lotsman](docs/images/lotsman.webp)
 
 # Автоматический выбор маршрута для OpenWrt и Linux
 
