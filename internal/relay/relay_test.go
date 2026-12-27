@@ -88,7 +88,7 @@ func TestDirectWhenHealthy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		conn, err := app.open(context.Background())
+		conn, err := app.Open(context.Background())
 		if err != nil {
 			t.Fatal(err)
 		}

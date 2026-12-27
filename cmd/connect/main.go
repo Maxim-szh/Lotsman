@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"example.org/lotsman/internal/netpath"
 	"flag"
 	"fmt"
 	"io"
@@ -14,7 +15,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -23,43 +23,14 @@ import (
 	"example.org/lotsman/internal/relay"
 )
 
-var label = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+var (
+	hostname      = netpath.Hostname
+	public        = netpath.Public
+	loopback      = netpath.Loopback
+	bindInterface = netpath.Bind
+	dialIP        = netpath.DialIP
+)
 
-func hostname(h string) bool {
-	parts := strings.Split(h, ".")
-	if len(parts) < 2 || len(parts) > 6 || len(h) > 90 {
-		return false
-	}
-	for _, l := range parts {
-		if !label.MatchString(l) || strings.HasPrefix(l, "xn--") {
-			return false
-		}
-	}
-	last := parts[len(parts)-1]
-	if len(last) < 2 || strings.Trim(last, "abcdefghijklmnopqrstuvwxyz") != "" {
-		return false
-	}
-	switch last {
-	case "ru", "su", "local", "lan", "internal", "localhost", "arpa", "home", "invalid", "test", "example":
-		return false
-	}
-	return true
-}
-func loopback(s string) bool {
-	a, e := netip.ParseAddrPort(s)
-	return e == nil && a.Addr().Is4() && a.Addr().IsLoopback() && a.Port() > 1023
-}
-func public(ip netip.Addr) bool {
-	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
-		return false
-	}
-	for _, p := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4"} {
-		if netip.MustParsePrefix(p).Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
 func probe(ctx context.Context, h string, dial gate.Dial) (bool, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
 	defer cancel()

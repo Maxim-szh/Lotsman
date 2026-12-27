@@ -1,4 +1,4 @@
-package main
+package netpath
 
 import (
 	"fmt"
@@ -10,7 +10,7 @@ import (
 
 // Bind each new TCP socket before connect. Never fall back to the default
 // table when the requested device has disappeared or binding fails.
-func bindInterface(d *net.Dialer, name string) error {
+func Bind(d *net.Dialer, name string) error {
 	if name == "" {
 		return nil
 	}

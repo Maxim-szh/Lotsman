@@ -1,4 +1,4 @@
-package main
+package netpath
 
 import (
 	"golang.org/x/sys/unix"
@@ -14,7 +14,7 @@ func TestDeviceBinding(t *testing.T) {
 	}
 	defer ln.Close()
 	d := net.Dialer{Timeout: time.Second}
-	if err = bindInterface(&d, "lo"); err != nil {
+	if err = Bind(&d, "lo"); err != nil {
 		t.Fatal(err)
 	}
 	c, err := d.DialContext(t.Context(), "tcp4", ln.Addr().String())

@@ -19,6 +19,7 @@ const (
 	Inconclusive Failure = iota
 	EarlyReset
 	MatchingCutoff
+	ConnectTimeout // TCP establishment only, never slow HTTP or TLS
 )
 
 type Probes struct {
@@ -76,7 +77,7 @@ func round(parent context.Context, p Probes) Failure {
 		case <-ctx.Done():
 			return Inconclusive
 		case f := <-direct:
-			if f != EarlyReset && f != MatchingCutoff {
+			if f != EarlyReset && f != MatchingCutoff && f != ConnectTimeout {
 				return Inconclusive
 			}
 			cause = f

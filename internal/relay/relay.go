@@ -99,7 +99,7 @@ func (r *Relay) decide(ctx context.Context) error {
 		r.probing = wait
 		r.mu.Unlock()
 		hint := r.target.Probes.Direct(ctx)
-		if hint == gate.EarlyReset || hint == gate.MatchingCutoff {
+		if hint == gate.EarlyReset || hint == gate.MatchingCutoff || hint == gate.ConnectTimeout {
 			r.gate.Confirm(ctx, r.target.Name, r.target.Probes)
 		}
 		r.mu.Lock()
@@ -113,7 +113,8 @@ func (r *Relay) decide(ctx context.Context) error {
 	}
 }
 
-func (r *Relay) open(ctx context.Context) (net.Conn, error) {
+// Open chooses a path before any client bytes are forwarded.
+func (r *Relay) Open(ctx context.Context) (net.Conn, error) {
 	if err := r.decide(ctx); err != nil {
 		return nil, err
 	}
@@ -172,11 +173,6 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		http.Error(w, "denied", http.StatusForbidden)
 		return
 	}
-	h, ok := w.(http.Hijacker)
-	if !ok {
-		http.Error(w, "unsupported", http.StatusBadRequest)
-		return
-	}
 	select {
 	case r.slots <- struct{}{}:
 		defer func() { <-r.slots }()
@@ -184,9 +180,19 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
 	}
+	ServeTunnel(w, q, r.Open)
+}
+
+// ServeTunnel receives an already validated CONNECT request.
+func ServeTunnel(w http.ResponseWriter, q *http.Request, open gate.Dial) {
+	h, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "unsupported", http.StatusBadRequest)
+		return
+	}
 	ctx, cancel := context.WithTimeout(q.Context(), 18*time.Second)
 	defer cancel()
-	upstream, err := r.open(ctx)
+	upstream, err := open(ctx)
 	if err != nil {
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return
@@ -208,10 +214,15 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		return
 	}
 	// Keep bytes already read by net/http (pipelined TLS hello).
+	Bridge(client, upstream, rw.Reader)
+}
+
+// Bridge copies an opaque stream, including any bytes read ahead by the caller.
+func Bridge(client, upstream net.Conn, reader io.Reader) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, err := io.Copy(upstream, activity{rw.Reader, client, upstream})
+		_, err := io.Copy(upstream, activity{reader, client, upstream})
 		if t, ok := upstream.(interface{ CloseWrite() error }); ok && err == nil {
 			t.CloseWrite()
 		} else {

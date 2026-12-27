@@ -1,13 +1,13 @@
 //go:build !linux
 
-package main
+package netpath
 
 import (
 	"errors"
 	"net"
 )
 
-func bindInterface(_ *net.Dialer, name string) error {
+func Bind(_ *net.Dialer, name string) error {
 	if name != "" {
 		return errors.New("interface selection requires Linux")
 	}
