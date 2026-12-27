@@ -13,23 +13,15 @@ Lotsman compares the direct route and a backup for each new HTTPS destination. I
 > [!IMPORTANT]
 > This is the `v0.2.0-beta` development branch. [v0.1.5-beta](https://github.com/Maxim-szh/Lotsman/releases/tag/v0.1.5-beta) predates the new controller UI and adaptive checks. TCP/IPv4 port 443 only. There is no installable OpenWrt package yet.
 
-## How route selection works
+## How it works
 
-```mermaid
-flowchart TD
-    A["CONNECT / TPROXY"] --> B{"POLICY"}
-    B -->|DIRECT| D["Direct TCP"]
-    B -->|AUTO| C{"Direct TLS"}
-    C -->|OK| D
-    C -->|Uncertain| D
-    C -->|Repeated failure| E{"2 controls + backup TLS"}
-    E -->|2 successful rounds| F["VPN interface / SOCKS5"]
-    E -->|Failed check| D
-```
+Lotsman uses a direct connection by default and selects a route independently for each hostname. When a service has several IP addresses, Lotsman checks them in parallel and prefers a reachable address.
 
-A redirect from example.org to www.example.org creates a separate decision when the browser opens another connection. An address that completes a valid TLS handshake takes priority. By default all direct addresses must fail before TLS completes. A mix of resets, TCP timeouts and stalled handshakes is one failure category. Unknown errors or certificate failures veto a switch. Two comparison rounds must each pass both independent controls and the backup TLS check.
+If a direct connection fails, Lotsman checks the same service over the backup path while testing two independent control sites. This helps distinguish a problem reaching one service from a wider connectivity issue. A single timeout or HTTP error is insufficient to trigger a switch.
 
-Two matching rounds enable a five-minute backup route. Different pre-TLS network failures allow one tie-break round. Every round must pass both controls and the backup check. After switching, an independent confirmation runs in the background. A match extends the decision to seven days. A mismatch revokes it. With `-history`, confirmed decisions can survive a restart for the same address set and route configuration. New addresses require fresh evidence. A browser challenge or a slow page is insufficient evidence. No TLS interception certificate or replay of client requests is involved.
+When repeated checks confirm the failure and the backup path works, Lotsman selects that path for the hostname for five minutes. A background check can extend the decision to seven days or revoke it. Established connections keep their original route.
+
+[Algorithm and limitations](docs/controller.md)
 
 ## Local trial
 
