@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 304" width="1200" height="304" role="img" aria-labelledby="title desc">
+  <title id="title">Лоцман · Lotsman</title>
+  <desc id="desc">Маяк над морем. Между двумя узлами проходят прямой и резервный маршруты.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2=".45">
+      <stop stop-color="#081b32"/><stop offset="1" stop-color="#0b4756"/>
+    </linearGradient>
+    <linearGradient id="beam">
+      <stop stop-color="#ffe8a0" stop-opacity="0"/><stop offset="1" stop-color="#ffe8a0" stop-opacity=".85"/>
+    </linearGradient>
+    <pattern id="grid" width="46" height="46" patternUnits="userSpaceOnUse">
+      <path d="M46 0H0V46" fill="none" stroke="#8bd6d6" stroke-opacity=".09"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="304" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <path fill="url(#sky)" d="M0 0h1200v304H0z"/>
+    <path fill="url(#grid)" d="M0 0h1200v304H0z"/>
+    <g fill="none" stroke="#72e0ce" opacity=".14">
+      <circle cx="954" cy="99" r="63"/><circle cx="954" cy="99" r="113"/><circle cx="954" cy="99" r="163"/><circle cx="954" cy="99" r="213"/>
+    </g>
+    <path fill="url(#beam)" d="M529 0L954 91V106L529 137Z"/>
+    <g fill="#c6f7ee">
+      <circle cx="536" cy="62" r="2"/><circle cx="1051" cy="56" r="2.5"/><circle cx="677" cy="160" r="2"/>
+      <path d="M754 23l2 7 7 2-7 2-2 7-2-7-7-2 7-2ZM1120 92l2 8 8 2-8 2-2 8-2-8-8-2 8-2Z"/>
+    </g>
+    <g font-family="Arial, Helvetica, sans-serif">
+      <text x="88" y="95" font-size="29" font-weight="700" letter-spacing="9" fill="#6be7cf">LOTSMAN</text>
+      <text x="80" y="207" font-size="112" font-weight="700" letter-spacing="-4" fill="#f3fbff">Лоцман</text>
+    </g>
+    <path fill="#146177" d="M500 240L605 197 668 223 721 202 786 232 867 206 1035 237 1122 181 1200 210V304H500Z"/>
+    <path fill="#0b354b" d="M0 272Q130 238 257 267T537 253Q650 218 771 247T1089 232L1200 203V304H0Z"/>
+    <path fill="#071f34" d="M0 287Q183 253 356 282T628 271Q759 243 885 275T1200 245V304H0Z"/>
+    <path fill="#092339" d="M824 256l60-40 24 1 32-30 56 10 46 27 48 30Z"/>
+    <path fill="#f1f5e9" d="M937 117h34l13 102h-60Z"/>
+    <path fill="#f38160" d="M934 141h40l3 22h-46Zm-6 44h52l3 22h-58Z"/>
+    <path fill="#11354a" opacity=".3" d="M959 117h12l13 102h-22Z"/>
+    <path fill="#0b2637" d="M949 129h9v13h-9zm-2 72q7-11 14 0v18h-14Z"/>
+    <path fill="#082338" d="M925 111h58v9h-58zM933 82h42v30h-42z"/>
+    <path fill="#ffe59a" d="M938 86h32v24h-32z"/>
+    <path fill="#f38160" d="M922 83l32-23 32 23Z"/>
+    <path stroke="#f6e8c2" stroke-width="3" d="M954 61V46"/>
+    <path fill="none" stroke="#ffd484" stroke-width="4" stroke-linecap="round" stroke-dasharray="7 11" d="M585 251C672 251 693 129 790 129S888 251 1112 251"/>
+    <path stroke="#63e8d1" stroke-width="5" d="M585 251H1112"/>
+    <g fill="#0b354b" stroke-width="5">
+      <circle cx="585" cy="251" r="10" stroke="#63e8d1"/><circle cx="1112" cy="251" r="10" stroke="#63e8d1"/>
+      <circle cx="790" cy="129" r="9" stroke="#ffd484"/>
+    </g>
+  </g>
+</svg>
