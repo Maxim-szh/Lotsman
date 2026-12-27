@@ -10,9 +10,6 @@
 
 Lotsman compares the direct route and a backup for each new HTTPS destination. It works with an existing Linux tunnel interface or a local SOCKS5 endpoint. The controller does not need Podkop, a particular VPN provider or a custom DNS service.
 
-> [!IMPORTANT]
-> This is the `v0.2.0-beta` development branch. [v0.1.5-beta](https://github.com/Maxim-szh/Lotsman/releases/tag/v0.1.5-beta) predates the new controller UI and adaptive checks. TCP/IPv4 port 443 only. There is no installable OpenWrt package yet.
-
 ## How it works
 
 Lotsman uses a direct connection by default and selects a route independently for each hostname. When a service has several IP addresses, Lotsman checks them in parallel and prefers a reachable address.
@@ -44,6 +41,8 @@ The optional procd service is disabled by default. Configure a single backup in 
 Linux TPROXY requires manual policy routing and nftables for a single test client. The optional lease only protects deployments using the [dedicated set](openwrt/lotsman.nft). It expires within six seconds of the last refresh. Existing connections may break. Do not expose the listener. Test in isolation and remove interception before uninstalling. See the [Russian deployment notes](openwrt/README.md).
 
 ## Limits and licence
+
+The controller supports HTTPS over TCP/IPv4 on port 443. OpenWrt installation currently requires a source build.
 
 Optional checks are disabled by default. Use `-site-pair` for independent apex and www checks. With `-discover-assets`, the controller fetches a public root page after confirmation and checks up to three related hosts. External hosts require an exact entry in `-cdn-hosts`. With `-verify-cuts`, repeated interruptions can trigger separate root GETs to compare a truncated response against a complete one. No browser cookies or paths are copied.
 
