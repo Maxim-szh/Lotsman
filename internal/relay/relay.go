@@ -15,10 +15,16 @@ import (
 )
 
 type Target struct {
+	Suspect           func(context.Context)
+	RestoreUntil      time.Time
+	Schedule          func(*Relay, func(context.Context, time.Time) bool)
+	Failed            func(*Relay)
 	Name              string
 	Allowed           func() bool
 	Direct, Alternate gate.Dial
 	Probes            gate.Probes
+	Gap               func(gate.Failure) time.Duration
+	Result            func(gate.Failure, bool, time.Duration)
 }
 type Relay struct {
 	target      Target
@@ -35,7 +41,11 @@ func New(t Target) (*Relay, error) {
 	if t.Name == "" || t.Allowed == nil || t.Direct == nil || t.Alternate == nil || t.Probes.Direct == nil || t.Probes.Alternate == nil || t.Probes.Controls[0] == nil || t.Probes.Controls[1] == nil {
 		return nil, errors.New("incomplete relay configuration")
 	}
-	return &Relay{target: t, gate: gate.New(t.Name, t.Allowed), slots: make(chan struct{}, 8)}, nil
+	g := gate.New(t.Name, t.Allowed)
+	if !t.RestoreUntil.IsZero() {
+		g.Restore(t.Name, t.RestoreUntil)
+	}
+	return &Relay{target: t, gate: g, slots: make(chan struct{}, 8)}, nil
 }
 
 // Only count failures while opening a previously confirmed upstream.
@@ -60,8 +70,9 @@ func (r *Relay) outcome(ok bool, now time.Time) {
 }
 
 // Collapse concurrent browser connections into a single decision.
-// The first failure only starts the comparison. The gate requires two
+// The first direct observation starts the comparison. The gate requires two
 // complete, matching rounds from independent connections.
+func (r *Relay) Prepare(ctx context.Context) error { return r.decide(ctx) }
 func (r *Relay) decide(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -98,9 +109,22 @@ func (r *Relay) decide(ctx context.Context) error {
 		wait := make(chan struct{})
 		r.probing = wait
 		r.mu.Unlock()
+		start := time.Now()
 		hint := r.target.Probes.Direct(ctx)
-		if hint == gate.EarlyReset || hint == gate.MatchingCutoff || hint == gate.ConnectTimeout {
-			r.gate.Confirm(ctx, r.target.Name, r.target.Probes)
+		if hint == gate.EarlyReset || hint == gate.MatchingCutoff || hint == gate.ConnectTimeout || hint == gate.TLSStall || hint == gate.MixedTransport {
+			gap := 2 * time.Second
+			if r.target.Gap != nil {
+				gap = r.target.Gap(hint)
+			}
+			if r.target.Suspect != nil && ctx.Err() == nil {
+				r.target.Suspect(ctx)
+			}
+			if r.gate.ConfirmObserved(ctx, r.target.Name, r.target.Probes, gap, hint) && r.target.Schedule != nil {
+				r.target.Schedule(r, r.gate.Promotion(r.target.Name, r.target.Probes))
+			}
+		}
+		if r.target.Result != nil {
+			r.target.Result(hint, r.gate.Active(r.target.Name), time.Since(start))
 		}
 		r.mu.Lock()
 		if ctx.Err() == nil && !r.gate.Active(r.target.Name) {
@@ -112,6 +136,12 @@ func (r *Relay) decide(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
+
+// Revoke invalidates pending promotions without closing existing streams.
+func (r *Relay) Revoke() { r.gate.Revoke() }
+
+// BackupActive does not extend an existing decision.
+func (r *Relay) BackupActive() bool { return r.gate.Active(r.target.Name) }
 
 // Open chooses a path before any client bytes are forwarded.
 func (r *Relay) Open(ctx context.Context) (net.Conn, error) {
@@ -141,6 +171,9 @@ func (r *Relay) Open(ctx context.Context) (net.Conn, error) {
 		}
 		if alt && ctx.Err() == nil && (err != nil || c == nil) && r.target.Allowed() {
 			r.outcome(false, time.Now())
+			if r.target.Failed != nil {
+				r.target.Failed(r)
+			}
 		}
 		return nil, gate.ErrKeep
 	}

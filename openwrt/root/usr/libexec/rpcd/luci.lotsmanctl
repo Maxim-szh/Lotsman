@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+case "${1:-}/${2:-}" in
+ list/) echo '{"status":{},"preview":{"mode":"String","profile":"String"},"apply":{"mode":"String","profile":"String"},"diagnose":{"host":"String"},"recheck":{"host":"String"}}'; exit 0 ;;
+ call/status|call/preview|call/apply|call/diagnose|call/recheck)
+ exec /usr/bin/lotsman -admin /var/run/lotsman/control.sock -ctl "$2" ;;
+ *) exit 1 ;;
+esac

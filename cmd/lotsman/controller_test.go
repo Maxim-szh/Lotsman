@@ -29,6 +29,7 @@ func fixture(t *testing.T) *controller {
 	if e != nil {
 		t.Fatal(e)
 	}
+	c.monitor = false
 	c.lookup = func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{ip}, nil }
 	c.direct = func(netip.Addr) gate.Dial {
 		return func(context.Context) (net.Conn, error) { return nil, errors.New("direct") }
@@ -128,6 +129,12 @@ func TestNoSwitch(t *testing.T) {
 				if _, ok := conn.(directConn); !ok {
 					t.Fatal("wrong path")
 				}
+			}
+			c.stats.Lock()
+			n := c.stats.total
+			c.stats.Unlock()
+			if (reason == "dns" && n.DNSVeto == 0) || (reason == "internet" && n.ControlVeto == 0) || (reason == "backup" && n.BackupVeto == 0) {
+				t.Fatalf("missing veto for %s: %+v", reason, n)
 			}
 
 		})
@@ -264,5 +271,121 @@ func TestReset(t *testing.T) {
 	})
 	if ok || f != gate.EarlyReset {
 		t.Fatal("reset not detected", f)
+	}
+}
+
+// A browser challenge belongs to the end-to-end TLS stream, not to the
+// controller. The first HTTP response must not trigger a retry or a path change.
+func TestBrowserChallenge(t *testing.T) {
+	for _, backup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("backup-%t", backup), func(t *testing.T) {
+			t.Parallel()
+			c := fixture(t)
+			c.monitor = true
+			var requests atomic.Int32
+			origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if requests.Add(1) == 1 {
+					w.Header().Set("cf-mitigated", "challenge")
+					w.WriteHeader(403)
+					return
+				}
+				w.WriteHeader(200)
+			}))
+			defer origin.Close()
+			endpoint := func(netip.Addr) gate.Dial {
+				return func(ctx context.Context) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "tcp", origin.Listener.Addr().String())
+				}
+			}
+			if backup {
+				c.alternate = endpoint
+			} else {
+				c.direct = endpoint
+			}
+			cfg := origin.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			c.check = func(ctx context.Context, h string, d gate.Dial) (bool, gate.Failure) {
+				if h != "example.com" {
+					return true, gate.Inconclusive
+				}
+				conn, err := d(ctx)
+				if err != nil {
+					return false, gate.EarlyReset
+				}
+				defer conn.Close()
+				v := cfg.Clone()
+				v.ServerName = h
+				return tls.Client(conn, v).HandshakeContext(ctx) == nil, gate.Inconclusive
+			}
+			proxy := httptest.NewServer(c)
+			defer proxy.Close()
+			u, _ := url.Parse(proxy.URL)
+			client := http.Client{Transport: &http.Transport{TLSClientConfig: cfg, DisableKeepAlives: true, Proxy: http.ProxyURL(u)}, Timeout: 7 * time.Second}
+			for _, expected := range []int{403, 200} {
+				res, err := client.Get("https://example.com/")
+				if err != nil {
+					t.Fatal(err)
+				}
+				res.Body.Close()
+				if res.StatusCode != expected {
+					t.Fatal("unexpected response", res.StatusCode)
+				}
+			}
+			want := "direct"
+			if backup {
+				want = "backup"
+			}
+			if requests.Load() != 2 || c.stats.get("example.com").Route != want {
+				t.Fatal("path switched or request replayed")
+			}
+		})
+	}
+}
+
+func TestExactConnectOnly(t *testing.T) {
+	cfg := baseConfig()
+	cfg.connectOnly = "a.example.org,b.example.org"
+	c, err := cfg.build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits := 0
+	c.lookup = func(context.Context, string, string) ([]netip.Addr, error) { hits++; return nil, nil }
+	for _, h := range []string{"example.org", "x.a.example.org", "a.example.org.evil", "b.example.org"} {
+		req := httptest.NewRequest("CONNECT", h+":443", nil)
+		w := httptest.NewRecorder()
+		c.ServeHTTP(w, req)
+		want := 403
+		if h == "b.example.org" {
+			want = 502
+		}
+		if w.Code != want {
+			t.Fatalf("status %d expected %d", w.Code, want)
+		}
+	}
+	if hits != 1 {
+		t.Fatal("unexpected lookup")
+	}
+	cfg.connectOnly = "a.example.org,"
+	if _, e := cfg.build(); e == nil {
+		t.Fatal("accepted empty item")
+	}
+}
+
+func TestMixedTransport(t *testing.T) {
+	for _, a := range []gate.Failure{gate.ConnectTimeout, gate.EarlyReset, gate.TLSStall, gate.MixedTransport} {
+		for _, b := range []gate.Failure{gate.ConnectTimeout, gate.EarlyReset, gate.TLSStall, gate.MixedTransport} {
+			want := gate.MixedTransport
+			if a == b {
+				want = a
+			}
+			if mergeFailure(a, b) != want {
+				t.Fatal("hard failure lost")
+			}
+			for _, bad := range []gate.Failure{gate.Inconclusive, gate.MatchingCutoff} {
+				if mergeFailure(mergeFailure(a, bad), b) != gate.Inconclusive || mergeFailure(bad, a) != gate.Inconclusive {
+					t.Fatal("unsafe merge")
+				}
+			}
+		}
 	}
 }

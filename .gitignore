@@ -57,3 +57,5 @@
 *.bak.*
 *.pprof
 *.mobileconfig
+
+!.github/workflows/tests.yml

@@ -128,3 +128,30 @@ func TestIsolatedSwitch(t *testing.T) {
 	check(t, selected, target)
 	check(t, other, reader)
 }
+
+func TestTransportTieBreak(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		second, third Failure
+		want          bool
+		calls         int
+	}{
+		{"reset repeats", EarlyReset, EarlyReset, true, 3},
+		{"stall repeats", EarlyReset, TLSStall, true, 3},
+		{"unrelated", EarlyReset, ConnectTimeout, false, 3},
+		{"recovered", EarlyReset, Inconclusive, false, 3},
+		{"cutoff", MatchingCutoff, TLSStall, false, 2},
+		{"unknown", Inconclusive, TLSStall, false, 2},
+		{"same", TLSStall, Inconclusive, true, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := New(h, func() bool { return true })
+			p := valid()
+			calls := 0
+			p.Direct = func(context.Context) Failure { calls++; return []Failure{TLSStall, tc.second, tc.third}[calls-1] }
+			if g.confirm(t.Context(), h, p, 0) != tc.want || g.Active(h) != tc.want || calls != tc.calls {
+				t.Fatalf("active=%v calls=%d", g.Active(h), calls)
+			}
+		})
+	}
+}

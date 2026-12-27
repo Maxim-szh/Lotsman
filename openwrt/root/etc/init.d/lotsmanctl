@@ -1,0 +1,45 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=95
+
+start_service() {
+ local enabled listen a b vpn socks direct except history client lease
+ local site_pair discover_assets verify_cuts cdn_hosts quic_dedicated tproxy_only connect_only
+ config_load lotsmanctl
+ config_get_bool enabled main enabled 0
+ [ "$enabled" = 1 ] || return 0
+ config_get listen main listen 127.0.0.1:18082
+ config_get a main control_a
+ config_get b main control_b
+ config_get vpn main vpn_interface
+ config_get socks main socks
+ config_get direct main direct_interface
+ config_get except main direct_only
+ config_get_bool history main history 0
+ config_get client main client
+ config_get_bool lease main nft_lease 0
+ config_get_bool site_pair main site_pair 0
+ config_get_bool discover_assets main discover_assets 0
+ config_get_bool verify_cuts main verify_cuts 0
+ config_get cdn_hosts main cdn_hosts
+ config_get quic_dedicated main quic_dedicated
+ config_get tproxy_only main tproxy_only
+ config_get connect_only main connect_only
+ umask 077
+ mkdir -p /etc/lotsmanctl /var/run/lotsman || return 1
+ procd_open_instance
+ procd_set_param command /usr/bin/lotsman -listen "$listen" -control-a "$a" -control-b "$b" -vpn-interface "$vpn" -socks "$socks" -direct-interface "$direct" -direct-only "$except" -admin /var/run/lotsman/control.sock -policy /etc/lotsmanctl/profile.json
+ [ "$history" = 1 ] && procd_append_param command -history /etc/lotsmanctl/history.json
+ [ -n "$client" ] && procd_append_param command -tproxy-client "$client"
+ [ "$lease" = 1 ] && procd_append_param command -nft-lease
+ [ "$site_pair" = 1 ] && procd_append_param command -site-pair
+ [ "$discover_assets" = 1 ] && procd_append_param command -discover-assets
+ [ "$verify_cuts" = 1 ] && procd_append_param command -verify-cuts
+ [ -n "$cdn_hosts" ] && procd_append_param command -cdn-hosts "$cdn_hosts"
+ [ -n "$quic_dedicated" ] && procd_append_param command -quic-dedicated "$quic_dedicated"
+ [ -n "$tproxy_only" ] && procd_append_param command -tproxy-only "$tproxy_only"
+ [ -n "$connect_only" ] && procd_append_param command -connect-only "$connect_only"
+ procd_set_param respawn 3600 10 3
+ procd_set_param stderr 1
+ procd_close_instance
+}

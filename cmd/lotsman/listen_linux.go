@@ -9,14 +9,30 @@ import (
 	"syscall"
 )
 
-func (c *controller) transparent(cfg config) error {
+func (c *controller) transparent(ctx context.Context, cfg config) error {
 
 	ln, err := listenTransparent(cfg.listen)
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
-	return c.accept(ln, netip.MustParseAddr(cfg.client))
+	if cfg.guarded {
+		var targets func() []netip.Addr
+		if len(c.dedicated) > 0 {
+			targets = c.quicSet
+		}
+		stop, err := keepTargets(ctx, netip.MustParseAddr(cfg.client), targets)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
+	context.AfterFunc(ctx, func() { ln.Close() })
+	err = c.accept(ln, netip.MustParseAddr(cfg.client))
+	if ctx.Err() != nil {
+		return nil
+	}
+	return err
 }
 
 func (c *controller) accept(ln net.Listener, allowed netip.Addr) error {
