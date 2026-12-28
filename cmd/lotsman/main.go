@@ -20,13 +20,19 @@ import (
 	"time"
 
 	"example.org/lotsman/gate"
+	"example.org/lotsman/internal/direct"
 	"example.org/lotsman/internal/netpath"
 	"example.org/lotsman/internal/relay"
+	"example.org/lotsman/internal/resolver"
 	"golang.org/x/net/netutil"
 	"golang.org/x/net/publicsuffix"
 )
 
 type config struct {
+	relayUDP                                             bool
+	extra                                                string
+	ingress, sports, destinations                        string
+	directFile                                           string
 	quic, cdn                                            string
 	cut                                                  bool
 	pair, assets                                         bool
@@ -36,9 +42,31 @@ type config struct {
 	listen, client, device, socks, direct, a, b, exclude string
 }
 
+// Keep the managed pilot single-client. The static lease can admit up to
+// 16 explicitly named clients sharing the same ingress and routing policy.
+func (cfg config) clients() ([]netip.Addr, error) {
+	names := strings.Split(cfg.client, ",")
+	if len(names) > 16 || (len(names) > 1 && (cfg.ingress != "" || !cfg.guarded || cfg.pilot != "")) {
+		return nil, os.ErrInvalid
+	}
+	seen := make(map[netip.Addr]bool)
+	var clients []netip.Addr
+	for _, raw := range names {
+		ip, e := netip.ParseAddr(raw)
+		if e != nil || !ip.Is4() || !ip.IsPrivate() || seen[ip] {
+			return nil, os.ErrInvalid
+		}
+		clients = append(clients, ip)
+		seen[ip] = true
+	}
+	return clients, nil
+}
 func (cfg config) build() (*controller, error) {
 	invalid := errors.New("invalid policy or transport")
-	if (cfg.device == "") == (cfg.socks == "") || cfg.device != "" && cfg.device == cfg.direct || cfg.socks != "" && (!netpath.Loopback(cfg.socks) || cfg.socks == cfg.listen) {
+	if (cfg.ingress != "" || cfg.sports != "" || cfg.destinations != "") && (cfg.client == "" || cfg.ingress == "" || cfg.sports == "" || cfg.destinations == "") {
+		return nil, invalid
+	}
+	if (cfg.device == "") == (cfg.socks == "") || cfg.device != "" && cfg.device == cfg.direct || cfg.socks != "" && (!netpath.Loopback(cfg.socks) || sameListener(cfg.listen, cfg.socks)) {
 		return nil, invalid
 	}
 	if !netpath.Hostname(cfg.a) || !netpath.Hostname(cfg.b) {
@@ -57,9 +85,9 @@ func (cfg config) build() (*controller, error) {
 			return nil, invalid
 		}
 	} else {
-		ip, err := netip.ParseAddr(cfg.client)
+		_, err := cfg.clients()
 		addr, ae := netip.ParseAddrPort(cfg.listen)
-		if err != nil || !ip.Is4() || !ip.IsPrivate() || ae != nil || !addr.Addr().Is4() || !addr.Addr().IsUnspecified() || addr.Port() < 1024 {
+		if err != nil || ae != nil || !addr.Addr().Is4() || !addr.Addr().IsUnspecified() || addr.Port() < 1024 {
 			return nil, invalid
 		}
 	}
@@ -68,6 +96,25 @@ func (cfg config) build() (*controller, error) {
 		return nil, invalid
 	}
 	c := &controller{monitor: true, routeScope: keyOf(strings.Join([]string{cfg.device, cfg.socks, cfg.direct, cfg.a, cfg.b}, "|"))}
+	bypass, err := direct.Read(cfg.directFile)
+	if err != nil {
+		return nil, invalid
+	}
+	c.bypass.Store(&bypass)
+	if cfg.extra != "" {
+		if cfg.socks == "" {
+			return nil, invalid
+		}
+		seen := map[string]bool{cfg.socks: true}
+		for _, ep := range strings.Split(cfg.extra, ",") {
+			if seen[ep] || !netpath.Loopback(ep) || sameListener(cfg.listen, ep) || len(c.extra) >= 2 {
+				return nil, invalid
+			}
+			seen[ep] = true
+			c.extra = append(c.extra, ep)
+		}
+		c.routeScope = keyOf(c.routeScope + "|" + cfg.extra)
+	}
 	c.transport = "SOCKS5"
 	if cfg.device != "" {
 		c.transport = "VPN"
@@ -160,7 +207,7 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		return
 	}
 	if c.excluded(h) {
-		relay.ServeTunnel(w, q, c.choose(ips, new(atomic.Pointer[netip.Addr])))
+		relay.ServeTunnel(w, q, c.bypassDial(c.choose(ips, new(atomic.Pointer[netip.Addr])), false, false))
 		return
 	}
 	r, err := c.target(h, ips, ips[0])
@@ -171,7 +218,7 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	r.ServeHTTP(w, q)
 }
 
-const version = "v0.2.0-beta"
+const version = "v0.2.5-beta"
 
 func run() error {
 	showVersion := flag.Bool("version", false, "print Lotsman version and exit")
@@ -181,20 +228,26 @@ func run() error {
 	method := flag.String("ctl", "", "status, diagnose, recheck, preview or apply")
 	var cfg config
 	flag.BoolVar(&cfg.guarded, "nft-lease", false, "maintain the dedicated ip lotsman active TPROXY set")
+	flag.BoolVar(&cfg.relayUDP, "quic-relay", false, "forward UDP/443 on dedicated confirmed targets via a single UDP-capable exit")
 	flag.StringVar(&cfg.quic, "quic-dedicated", "", "opt-in TPROXY fallback for confirmed host=dedicated-IPv4 pairs")
 	flag.StringVar(&cfg.cdn, "cdn-hosts", "", "exact external asset hosts eligible for independent checks")
 	flag.BoolVar(&cfg.cut, "verify-cuts", false, "verify repeated post-TLS interruptions with anonymous public root GETs")
 	flag.BoolVar(&cfg.pair, "site-pair", false, "independently probe the apex/www companion after a network failure")
 	flag.BoolVar(&cfg.assets, "discover-assets", false, "inspect a separate public root page after promotion")
+	flag.StringVar(&cfg.ingress, "pilot-ingress", "", "manage a bounded Linux pilot on this interface")
+	flag.StringVar(&cfg.destinations, "pilot-ips", "", "explicit public IPv4 subset for the managed pilot")
+	flag.StringVar(&cfg.sports, "pilot-ports", "", "reserved test source port range (maximum 16)")
 	flag.StringVar(&cfg.pilot, "tproxy-only", "", "restrict alternate routing to exact names during a TPROXY test")
 	flag.StringVar(&cfg.connectOnly, "connect-only", "", "restrict local CONNECT to listed exact public hostnames")
 	flag.StringVar(&cfg.listen, "listen", "127.0.0.1:18082", "loopback CONNECT address or 0.0.0.0:port for Linux TPROXY")
-	flag.StringVar(&cfg.client, "tproxy-client", "", "enable Linux TPROXY for one private IPv4 client")
+	flag.StringVar(&cfg.client, "tproxy-client", "", "enable Linux TPROXY for exact private IPv4 clients separated by commas")
 	flag.StringVar(&cfg.device, "vpn-interface", "", "existing Linux tunnel device")
 	flag.StringVar(&cfg.direct, "direct-interface", "", "optional physical device for direct connections")
+	flag.StringVar(&cfg.extra, "socks-extra", "", "up to two more local SOCKS5 endpoints separated by commas")
 	flag.StringVar(&cfg.socks, "socks", "", "local SOCKS5 address without credentials")
 	flag.StringVar(&cfg.a, "control-a", "", "first independent HTTPS control")
 	flag.StringVar(&cfg.b, "control-b", "", "second independent HTTPS control")
+	flag.StringVar(&cfg.directFile, "direct-file", "", "protected DNS suffixes, one per line")
 	flag.StringVar(&cfg.exclude, "direct-only", "", "comma-separated public suffixes to keep direct")
 	flag.Parse()
 	if *showVersion {
@@ -233,6 +286,23 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if cfg.directFile != "" {
+		hup := make(chan os.Signal, 1)
+		signal.Notify(hup, syscall.SIGHUP)
+		defer signal.Stop(hup)
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-hup:
+					if !c.reloadDirect(cfg.directFile) {
+						fmt.Fprintln(os.Stderr, "Invalid exclusions. New automatic decisions disabled until successful reload.")
+					}
+				}
+			}
+		}()
+	}
 	finish := c.maintenance(ctx, *state)
 	defer finish()
 	if *socket != "" {
@@ -259,8 +329,18 @@ func run() error {
 	return err
 }
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "resolver" {
+		resolver.Main(os.Args[2:])
+		return
+	}
 	if run() != nil {
 		fmt.Fprintln(os.Stderr, "Lotsman stopped. Check flags, interfaces and listener.")
 		os.Exit(1)
 	}
+}
+
+func sameListener(bind, endpoint string) bool {
+	a, e := netip.ParseAddrPort(bind)
+	b, f := netip.ParseAddrPort(endpoint)
+	return e == nil && f == nil && a.Port() == b.Port() && (a.Addr().IsUnspecified() || a.Addr() == b.Addr())
 }

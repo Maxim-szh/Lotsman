@@ -1,4 +1,4 @@
-package main
+package resolver
 
 import (
 	"context"
@@ -45,7 +45,7 @@ func TestLocalFakeIP(t *testing.T) {
 	}
 	defer srv.Shutdown()
 	s := resolver{fake: sock.LocalAddr().String()}
-	s.routes.Store(&names{"demo.example.org": true, "bad.example.org": true})
+	s.routes.Store(&snapshot{exact: names{"demo.example.org": true, "bad.example.org": true}})
 	for _, tc := range []struct {
 		name    string
 		typ     uint16

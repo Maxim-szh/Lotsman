@@ -1,4 +1,4 @@
-package main
+package resolver
 
 import (
 	"bytes"
@@ -24,7 +24,7 @@ func TestReload(t *testing.T) {
 		if (err == nil) != valid {
 			t.Fatal(val)
 		}
-		if val != "www.sample.test" && !(*s.routes.Load())["sample.test"] {
+		if val != "www.sample.test" && !s.routes.Load().exact["sample.test"] {
 			t.Fatal("lost previous set")
 		}
 	}
@@ -51,7 +51,7 @@ func TestDoH(t *testing.T) {
 			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/dns-message"}}, Body: io.NopCloser(bytes.NewReader(data))}, nil
 		})}
 		s := resolver{clients: []*http.Client{client}, urls: []string{"https://example.org/dns-query"}}
-		s.routes.Store(&names{"www.sample.test": true})
+		s.routes.Store(&snapshot{exact: names{"www.sample.test": true}})
 		q := new(dns.Msg)
 		q.SetQuestion("sample.test.", dns.TypeA)
 		q.Id = 431

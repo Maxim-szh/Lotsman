@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"example.org/lotsman/gate"
 	"example.org/lotsman/internal/relay"
 )
 
@@ -19,6 +20,7 @@ type verification struct {
 	owner            *relay.Relay
 	verify           func(context.Context, time.Time) bool
 	pin              netip.Addr
+	dial             gate.Dial
 }
 
 func (c *controller) verifyRoute(ctx context.Context, v verification) {
@@ -31,6 +33,16 @@ func (c *controller) verifyRoute(ctx context.Context, v verification) {
 	}
 	until := time.Now().Add(retention).Truncate(time.Second)
 	if !v.verify(ctx, until) {
+		if ctx.Err() == nil {
+			active := v.owner.BackupActive()
+			c.stats.Lock()
+			if active {
+				c.stats.total.TemporaryOnly++
+			} else {
+				c.stats.total.PromotionRejected++
+			}
+			c.stats.Unlock()
+		}
 		return
 	}
 	c.mu.Lock()
@@ -38,11 +50,11 @@ func (c *controller) verifyRoute(ctx context.Context, v verification) {
 	if !current() || !v.owner.BackupActive() || ctx.Err() != nil {
 		return
 	}
-	c.stats.update(v.host, func(e *evidence, _ *counts) { e.Confirmed = v.scope; e.Expires = until.Unix() })
+	c.stats.update(v.host, func(e *evidence, n *counts) { n.Promoted++; e.Confirmed = v.scope; e.Expires = until.Unix() })
 	c.flushSoon()
 	if c.assets && rootPeer(v.host) != "" {
 		select {
-		case c.jobs <- related{host: v.host, pin: v.pin, source: v.owner}:
+		case c.jobs <- related{host: v.host, pin: v.pin, source: v.owner, dial: v.dial}:
 		default:
 		}
 	}
@@ -72,7 +84,7 @@ func (c *controller) background(ctx context.Context) func() {
 			}
 		})
 	}
-	if c.pair || c.assets {
+	if c.pair || c.assets || c.cut {
 		for range 2 {
 			wg.Go(func() { c.relatedWorker(ctx) })
 		}

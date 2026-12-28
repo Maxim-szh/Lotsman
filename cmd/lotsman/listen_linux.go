@@ -2,49 +2,70 @@ package main
 
 import (
 	"context"
+	"errors"
 	"golang.org/x/net/netutil"
 	"golang.org/x/sys/unix"
 	"net"
 	"net/netip"
+	"slices"
 	"syscall"
 )
 
-func (c *controller) transparent(ctx context.Context, cfg config) error {
+func (c *controller) transparent(ctx context.Context, cfg config) (result error) {
+	clients, e := cfg.clients()
+	if e != nil {
+		return e
+	}
+	if cfg.ingress != "" {
+		undo, err := installPilot(cfg, runNetwork)
+		if err != nil {
+			return err
+		}
+		defer func() { result = errors.Join(result, undo()) }()
+	}
 
 	ln, err := listenTransparent(cfg.listen)
 	if err != nil {
 		return err
 	}
+	ln = netutil.LimitListener(ln, 32)
 	defer ln.Close()
 	if cfg.guarded {
 		var targets func() []netip.Addr
 		if len(c.dedicated) > 0 {
 			targets = c.quicSet
 		}
-		stop, err := keepTargets(ctx, netip.MustParseAddr(cfg.client), targets)
+		lost := func() { ln.Close() }
+		if cfg.relayUDP {
+			closeUDP, e := c.startUDP(ctx, cfg, lost)
+			if e != nil {
+				return e
+			}
+			defer closeUDP()
+		}
+		stop, err := maintainLease(ctx, clients[0], targets, lost, cfg.relayUDP, clients[1:]...)
 		if err != nil {
 			return err
 		}
 		defer stop()
 	}
 	context.AfterFunc(ctx, func() { ln.Close() })
-	err = c.accept(ln, netip.MustParseAddr(cfg.client))
+	err = c.accept(ln, clients...)
 	if ctx.Err() != nil {
 		return nil
 	}
 	return err
 }
 
-func (c *controller) accept(ln net.Listener, allowed netip.Addr) error {
-	limited := netutil.LimitListener(ln, 32)
+func (c *controller) accept(ln net.Listener, allowed ...netip.Addr) error {
 	for {
-		conn, err := limited.Accept()
+		conn, err := ln.Accept()
 		if err != nil {
 			return err
 		}
 		src := conn.RemoteAddr().(*net.TCPAddr).AddrPort().Addr().Unmap()
 		dst := conn.LocalAddr().(*net.TCPAddr).AddrPort()
-		if src != allowed || dst.Port() != 443 {
+		if !slices.Contains(allowed, src) || dst.Port() != 443 {
 			conn.Close()
 			continue
 		}

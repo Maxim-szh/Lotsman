@@ -121,9 +121,23 @@ func TestDedicatedOnly(t *testing.T) {
 	if _, err := c.target(h, []netip.Addr{ip}, ip); err != nil {
 		t.Fatal(err)
 	}
+	if len(c.quicSet()) != 0 {
+		t.Fatal("old decision without fresh DNS")
+	}
+	c.noteDNS(h, []netip.Addr{ip})
 	if len(c.quicSet()) != 1 {
 		t.Fatal("eligible address missing")
 	}
+	c.noteDNS(h, nil)
+	if len(c.quicSet()) != 0 {
+		t.Fatal("withdrawn DNS")
+	}
+	c.noteDNS(h, []netip.Addr{ip})
+	c.noteDestination("other.example.net", ip)
+	if len(c.quicSet()) != 0 {
+		t.Fatal("other SNI")
+	}
+	delete(c.quicConflict, ip)
 	if _, err := c.target("another.example.com", []netip.Addr{ip}, ip); err != nil {
 		t.Fatal(err)
 	}
@@ -140,7 +154,7 @@ func TestCutChecksNeedEvidence(t *testing.T) {
 	c := fixture(t)
 	c.cut = true
 	c.direct = func(netip.Addr) gate.Dial { t.Fatal("unexpected dial"); return nil }
-	if c.verifyCut(context.Background(), "example.com", []netip.Addr{ip}, ip) {
+	if c.verifyCut(context.Background(), "example.com", []netip.Addr{ip}, c.alternate(ip)) {
 		t.Fatal("no evidence")
 	}
 }

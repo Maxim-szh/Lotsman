@@ -25,5 +25,6 @@ jobs:
           node tests/controller.cjs
           node tests/refresh.cjs
           sh tests/adapter.sh
+          sh tests/service.sh
           sh -n root/etc/init.d/lotsmanctl
           sh -n root/usr/libexec/rpcd/luci.lotsmanctl

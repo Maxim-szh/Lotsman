@@ -15,21 +15,30 @@ func lease(client netip.Addr) error {
 	return updateLease(client, nil)
 }
 func updateLease(client netip.Addr, targets func() []netip.Addr) error {
+	return applyLease(client, targets, false)
+}
+func applyLease(client netip.Addr, targets func() []netip.Addr, relay bool, extra ...netip.Addr) error {
 	batch := "flush set ip lotsman active\n"
 	if client.IsValid() {
-		if !client.Is4() || !client.IsPrivate() {
-			return fmt.Errorf("invalid client")
+		for _, member := range append([]netip.Addr{client}, extra...) {
+			if !member.Is4() || !member.IsPrivate() {
+				return fmt.Errorf("invalid client")
+			}
+			batch += fmt.Sprintf("add element ip lotsman active { %s timeout 6s }\n", member)
 		}
-		batch += fmt.Sprintf("add element ip lotsman active { %s timeout 6s }\n", client)
 	}
 	if targets != nil {
-		batch += "flush set ip lotsman quic_fallback\n"
+		set := "quic_fallback"
+		if relay {
+			set = "quic_relay"
+		}
+		batch += "flush set ip lotsman quic_fallback\nflush set ip lotsman quic_relay\n"
 		if client.IsValid() {
 			for _, ip := range targets() {
 				if !ip.Is4() {
 					return fmt.Errorf("invalid fallback")
 				}
-				batch += fmt.Sprintf("add element ip lotsman quic_fallback { %s timeout 6s }\n", ip)
+				batch += fmt.Sprintf("add element ip lotsman %s { %s timeout 6s }\n", set, ip)
 			}
 		}
 	}
@@ -40,10 +49,13 @@ func updateLease(client netip.Addr, targets func() []netip.Addr) error {
 	return cmd.Run()
 }
 func keepLease(ctx context.Context, client netip.Addr) (func(), error) {
-	return keepTargets(ctx, client, nil)
+	return keepTargets(ctx, client, nil, nil)
 }
-func keepTargets(ctx context.Context, client netip.Addr, targets func() []netip.Addr) (func(), error) {
-	if err := updateLease(client, targets); err != nil {
+func keepTargets(ctx context.Context, client netip.Addr, targets func() []netip.Addr, lost func()) (func(), error) {
+	return maintainLease(ctx, client, targets, lost, false)
+}
+func maintainLease(ctx context.Context, client netip.Addr, targets func() []netip.Addr, lost func(), relay bool, extra ...netip.Addr) (func(), error) {
+	if err := applyLease(client, targets, relay, extra...); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -55,10 +67,14 @@ func keepTargets(ctx context.Context, client netip.Addr, targets func() []netip.
 		for {
 			select {
 			case <-ctx.Done():
-				updateLease(netip.Addr{}, targets)
+				applyLease(netip.Addr{}, targets, relay)
 				return
 			case <-ticker.C:
-				if updateLease(client, targets) != nil {
+				if applyLease(client, targets, relay, extra...) != nil {
+					if lost != nil {
+						lost()
+					}
+					_ = applyLease(netip.Addr{}, targets, relay)
 					return
 				}
 			}

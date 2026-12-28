@@ -15,6 +15,7 @@ import (
 )
 
 type evidence struct {
+	LastProbe  int64  `json:"-"`
 	CutTime    int64  `json:"-"`
 	Confirmed  string `json:",omitempty"`
 	Expires    int64  `json:",omitempty"`
@@ -28,6 +29,9 @@ type evidence struct {
 	Cuts       int
 }
 type counts struct {
+	DirectExcluded, DirectNoName, DirectDNSMismatch                             uint64
+	Promoted, TemporaryOnly, PromotionRejected, TargetReuse, TargetMiss         uint64
+	CutQueued, CutDropped                                                       uint64
 	QueueVeto, DNSVeto, ControlVeto, BackupVeto                                 uint64
 	Direct, Backup, Failed, Resets, Timeouts, TLSStalls, Cuts, Repeated, Checks uint64
 }

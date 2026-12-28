@@ -7,9 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
+	"example.org/lotsman/gate"
 	"example.org/lotsman/internal/assets"
 	"example.org/lotsman/internal/netpath"
 	"example.org/lotsman/internal/relay"
@@ -18,6 +20,7 @@ import (
 
 type relatedKey struct{}
 type related struct {
+	dial   gate.Dial
 	host   string
 	pin    netip.Addr
 	source *relay.Relay
@@ -50,6 +53,26 @@ func (c *controller) enqueuePeer(h string) {
 	}
 }
 
+// A live direct stream, never a DNS request alone, can trigger a cutoff check.
+// Keep the observed address pinned and revalidate it before probing.
+func (c *controller) queueCut(host string, ip netip.Addr) {
+	if !c.cut || !netpath.Public(ip) || c.excluded(host) {
+		return
+	}
+	c.stats.update(host, func(e *evidence, n *counts) {
+		now := time.Now().Unix()
+		if e.LastBackup || e.Cuts < 2 || !recentCut(e.CutTime) || now-e.LastProbe < 30 {
+			return
+		}
+		select {
+		case c.jobs <- related{host: host, pin: ip}:
+			e.LastProbe = now
+			n.CutQueued++
+		default:
+			n.CutDropped++
+		}
+	})
+}
 func (c *controller) relatedWorker(ctx context.Context) {
 	for {
 		select {
@@ -65,7 +88,16 @@ func (c *controller) relatedWorker(ctx context.Context) {
 			} else {
 				ips := c.resolve(child, task.host)
 				if len(ips) > 0 {
-					r, e := c.target(task.host, ips, ips[0])
+					pin := ips[0]
+					if task.pin.IsValid() {
+						state := c.stats.get(task.host)
+						if !slices.Contains(ips, task.pin) || len(ips) > 4 || state.Cuts < 2 || state.LastBackup || !recentCut(state.CutTime) {
+							cancel()
+							continue
+						}
+						pin = task.pin
+					}
+					r, e := c.target(task.host, ips, pin)
 					if e == nil {
 						c.checkedRelated.Add(1)
 						_ = r.Prepare(child)
@@ -97,7 +129,10 @@ func (c *controller) discover(ctx context.Context, t related) {
 			if addr != t.host+":443" || !t.source.BackupActive() {
 				return nil, net.ErrClosed
 			}
-			return c.alternate(t.pin)(ctx)
+			if t.dial == nil {
+				return nil, net.ErrClosed
+			}
+			return t.dial(ctx)
 		}}
 	defer tr.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+t.host+"/", nil)

@@ -13,6 +13,9 @@ import (
 // Only explicit, operator-verified dedicated addresses are eligible.
 // An observed collision with another name disqualifies that address.
 func (c *controller) configureQUIC(cfg config) error {
+	if cfg.relayUDP && (cfg.extra != "" || cfg.quic == "" || cfg.ingress != "" || cfg.listen != "0.0.0.0:18082") {
+		return errors.New("UDP relay requires dedicated targets and one exit on the static template")
+	}
 	if cfg.quic == "" {
 		return nil
 	}
@@ -20,6 +23,8 @@ func (c *controller) configureQUIC(cfg config) error {
 	if !cfg.guarded || cfg.client == "" {
 		return invalid
 	}
+	c.quicFresh = make(map[netip.Addr]time.Time)
+	c.quicConflict = make(map[netip.Addr]bool)
 	c.dedicated = make(map[netip.Addr]string)
 	for _, pair := range strings.Split(cfg.quic, ",") {
 		h, raw, ok := strings.Cut(pair, "=")
@@ -36,7 +41,7 @@ func (c *controller) quicSet() []netip.Addr {
 	defer c.mu.Unlock()
 	var list []netip.Addr
 	for ip, h := range c.dedicated {
-		if c.excluded(h) {
+		if c.excluded(h) || c.quicConflict[ip] || !time.Now().Before(c.quicFresh[ip]) {
 			continue
 		}
 		e := c.stats.get(h)
@@ -62,4 +67,35 @@ func (c *controller) quicSet() []netip.Addr {
 		}
 	}
 	return list
+}
+
+// A dedicated address must have a recent DNS match. Conflicting visible
+// names disable fallback for that IP for the lifetime of this controller.
+func (c *controller) noteDNS(h string, ips []netip.Addr) {
+	if len(c.dedicated) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for ip, owner := range c.dedicated {
+		match := slices.Contains(ips, ip)
+		if owner != h {
+			if match {
+				c.quicConflict[ip] = true
+			}
+			continue
+		}
+		if match {
+			c.quicFresh[ip] = time.Now().Add(30 * time.Second)
+		} else {
+			delete(c.quicFresh, ip)
+		}
+	}
+}
+func (c *controller) noteDestination(h string, ip netip.Addr) {
+	if owner, found := c.dedicated[ip]; found && owner != h {
+		c.mu.Lock()
+		c.quicConflict[ip] = true
+		c.mu.Unlock()
+	}
 }

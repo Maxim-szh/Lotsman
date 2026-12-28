@@ -55,7 +55,8 @@ func (c *controller) api(q request) any {
 		t := c.timeout()
 		c.stats.Lock()
 		defer c.stats.Unlock()
-		return map[string]any{"settings": c.current(), "assets": c.discovered.Load(), "related": c.checkedRelated.Load(), "counts": c.stats.total, "entries": len(c.stats.entries), "timeout_ms": t.Milliseconds(), "latency_ms": c.stats.latency.Milliseconds(), "persistent": c.persistHistory, "save_error": c.stats.persistError, "transport": c.transport, "version": version}
+		return map[string]any{"settings": c.current(), "dns_shared": c.sharedDNS.Load(),
+			"udp_sessions": c.udpSessions.Load(), "udp_tx": c.udpSent.Load(), "udp_rx": c.udpReceived.Load(), "udp_drops": c.udpDrops.Load(), "udp_errors": c.udpErrors.Load(), "assets": c.discovered.Load(), "related": c.checkedRelated.Load(), "counts": c.stats.total, "entries": len(c.stats.entries), "timeout_ms": t.Milliseconds(), "latency_ms": c.stats.latency.Milliseconds(), "persistent": c.persistHistory, "save_error": c.stats.persistError, "transport": c.transport, "version": version}
 	case "preview", "apply":
 		if !q.options.valid() {
 			return bad

@@ -1,0 +1,126 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/binary"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+)
+
+func init() { extraLab = labHTTP3 }
+
+// A single-use SOCKS5 UDP fixture forwards one verified, fixed tuple to
+// the local HTTP/3 server. It cannot reach the public network.
+func localAssociate(t *testing.T, server net.Addr) string {
+	t.Helper()
+	l, e := net.Listen("tcp4", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	relay, e := net.ListenPacket("udp4", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { l.Close(); relay.Close() })
+	go func() {
+		ctrl, e := l.Accept()
+		if e != nil {
+			return
+		}
+		defer ctrl.Close()
+		ctrl.SetDeadline(time.Now().Add(8 * time.Second))
+		defer relay.Close()
+		var h [10]byte
+		if _, e = io.ReadFull(ctrl, h[:3]); e != nil || string(h[:3]) != "\x05\x01\x00" {
+			return
+		}
+		ctrl.Write([]byte{5, 0})
+		if _, e = io.ReadFull(ctrl, h[:]); e != nil || string(h[:4]) != "\x05\x03\x00\x01" {
+			return
+		}
+		copy(h[:], []byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
+		binary.BigEndian.PutUint16(h[8:], uint16(relay.LocalAddr().(*net.UDPAddr).Port))
+		ctrl.Write(h[:])
+		b := make([]byte, 65536)
+		var client net.Addr
+		expected := [10]byte{0, 0, 0, 1, 0, 0, 0, 0, 1, 187}
+		copy(expected[4:], ip.AsSlice())
+		for {
+			n, from, err := relay.ReadFrom(b[10:])
+			if err != nil {
+				return
+			}
+			if from.String() == server.String() {
+				if client != nil {
+					copy(b[:10], expected[:])
+					relay.WriteTo(b[:10+n], client)
+				}
+			} else if n > 10 && [10]byte(b[10:20]) == expected && (client == nil || client.String() == from.String()) {
+				client = from
+				relay.WriteTo(b[20:10+n], server)
+			}
+		}
+	}()
+	return l.Addr().String()
+}
+
+func labHTTP3(t *testing.T) {
+	c, client := relayFixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	cert := httptest.NewTLSServer(http.NotFoundHandler())
+	defer cert.Close()
+	payload := strings.Repeat("lotsman!", 32768)
+	origin, e := net.ListenPacket("udp4", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer origin.Close()
+	srv := http3.Server{TLSConfig: &tls.Config{Certificates: cert.TLS.Certificates}, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, payload) })}
+	go srv.Serve(origin)
+	defer srv.Close()
+	socks := localAssociate(t, origin.LocalAddr())
+	lost := make(chan struct{})
+	stop, e := c.startUDP(ctx, config{listen: "0.0.0.0:18082", client: client.String(), socks: socks}, func() { close(lost) })
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer stop()
+	release, e := maintainLease(ctx, client, c.quicSet, func() { t.Error("lease lost") }, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer release()
+	src, e := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(client, 0)))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer src.Close()
+	tr := http3.Transport{TLSClientConfig: cert.Client().Transport.(*http.Transport).TLSClientConfig.Clone(), Dial: func(ctx context.Context, _ string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
+		tc.ServerName = "example.com"
+		return quic.Dial(ctx, src, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 443)), tc, qc)
+	}}
+	defer tr.Close()
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://example.com/", nil)
+	res, e := tr.RoundTrip(req)
+	if e != nil {
+		t.Fatalf("H3: %v tx=%d rx=%d errors=%d", e, c.udpSent.Load(), c.udpReceived.Load(), c.udpErrors.Load())
+	}
+	defer res.Body.Close()
+	got, e := io.ReadAll(io.LimitReader(res.Body, int64(len(payload)+1)))
+	if e != nil || sha256.Sum256(got) != sha256.Sum256([]byte(payload)) || res.ProtoMajor != 3 || res.TLS == nil || len(res.TLS.VerifiedChains) == 0 || c.udpReceived.Load() == 0 || c.udpSent.Load() == 0 {
+		t.Fatal("H3 integrity or TLS failure", e)
+	}
+	t.Logf("HTTP/3 verified %d bytes tx=%d rx=%d", len(got), c.udpSent.Load(), c.udpReceived.Load())
+}
