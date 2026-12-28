@@ -49,3 +49,7 @@ Optional checks are disabled by default. Use `-site-pair` for independent apex a
 The experimental `-quic-dedicated` option requires a guarded TPROXY client and operator-verified dedicated IPv4 addresses. It rejects selected new QUIC Initial packets to encourage TCP retry. Never use a shared CDN address. Some applications will not retry.
 
 QUIC forwarding, IPv6, plain HTTP and recovery of established encrypted streams are outside this version. Some clients hide the target name or reuse an existing connection. The controller cannot identify the contents of encrypted responses. [MIT](LICENSE).
+
+## v0.2.5-beta
+
+[Experimental HTTP/3 forwarding](docs/native-pilot.md) requires confirmed, dedicated IPv4 destinations. [Changelog](CHANGELOG.md).

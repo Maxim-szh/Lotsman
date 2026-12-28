@@ -389,3 +389,44 @@ func TestMixedTransport(t *testing.T) {
 		}
 	}
 }
+
+func TestClientScope(t *testing.T) {
+	c := baseConfig()
+	c.listen = "0.0.0.0:18082"
+	c.client = "10.0.0.2,10.0.0.3"
+	if _, e := c.build(); e == nil {
+		t.Fatal("multi-client needs lease")
+	}
+	c.guarded = true
+	if _, e := c.build(); e != nil {
+		t.Fatal(e)
+	}
+	c.ingress = "br-lan"
+	if _, e := c.clients(); e == nil {
+		t.Fatal("managed pilot widened")
+	}
+	c.ingress = ""
+	for _, bad := range []string{"10.0.0.2,10.0.0.2", "10.0.0.2,", "10.0.0.0/24", "10.0.0.2,1.1.1.1", "10.0.0.2,::1", "10.0.0.2, 10.0.0.3"} {
+		c.client = bad
+		if _, e := c.build(); e == nil {
+			t.Fatal("invalid group accepted")
+		}
+	}
+}
+
+func TestDirectAccounting(t *testing.T) {
+	c := fixture(t)
+	for _, flags := range [][2]bool{{true, false}, {false, true}, {false, false}} {
+		a, b := net.Pipe()
+		conn, err := c.bypassDial(func(context.Context) (net.Conn, error) { return a, nil }, flags[0], flags[1])(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Close()
+		conn.Close()
+	}
+	n := c.stats.total
+	if n.Direct != 3 || n.DirectNoName != 1 || n.DirectDNSMismatch != 1 || n.DirectExcluded != 1 || n.Backup != 0 || len(c.stats.entries) != 0 {
+		t.Fatal("incorrect private aggregate")
+	}
+}

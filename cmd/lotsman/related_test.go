@@ -63,3 +63,33 @@ func TestSeparateDecision(t *testing.T) {
 		t.Fatal("inherited route")
 	}
 }
+
+func TestCutQueue(t *testing.T) {
+	c := fixture(t)
+	c.cut = true
+	c.jobs = make(chan related, 1)
+	h := "example.org"
+	c.queueCut(h, ip)
+	if len(c.jobs) > 0 {
+		t.Fatal("no evidence")
+	}
+	c.stats.update(h, func(e *evidence, n *counts) { e.Cuts = 2; e.CutTime = time.Now().Unix() })
+	c.queueCut(h, netip.MustParseAddr("10.0.0.2"))
+	c.exclude = []string{h}
+	c.queueCut(h, ip)
+	if len(c.jobs) > 0 {
+		t.Fatal("protected")
+	}
+	c.exclude = nil
+	c.queueCut(h, ip)
+	if len(c.jobs) != 1 {
+		t.Fatal("not scheduled")
+	}
+	if got := <-c.jobs; got.pin != ip || got.host != h {
+		t.Fatal("wrong pin")
+	}
+	c.queueCut(h, ip)
+	if len(c.jobs) != 0 {
+		t.Fatal("duplicate")
+	}
+}

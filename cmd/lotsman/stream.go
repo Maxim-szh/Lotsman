@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"example.org/lotsman/gate"
 	"example.org/lotsman/internal/netpath"
 	"example.org/lotsman/internal/relay"
 )
@@ -37,16 +38,43 @@ func hello(client net.Conn) (string, io.Reader) {
 	return name, io.MultiReader(&buf, client)
 }
 
+// Count direct decisions without creating history records for excluded
+// traffic, missing SNI or destinations that could not be verified.
+func (c *controller) bypassDial(dial gate.Dial, missing, mismatch bool) gate.Dial {
+	return func(ctx context.Context) (net.Conn, error) {
+		conn, err := dial(ctx)
+		c.stats.Lock()
+		defer c.stats.Unlock()
+		n := &c.stats.total
+		if err != nil {
+			n.Failed++
+			return conn, err
+		}
+		n.Direct++
+		switch {
+		case missing:
+			n.DirectNoName++
+		case mismatch:
+			n.DirectDNSMismatch++
+		default:
+			n.DirectExcluded++
+		}
+		return conn, nil
+	}
+}
+
 func (c *controller) stream(client net.Conn, dst netip.AddrPort) {
 	defer client.Close()
 	if dst.Port() != 443 || !netpath.Public(dst.Addr()) {
 		return
 	}
 	name, reader := hello(client)
+	c.noteDestination(name, dst.Addr())
 	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 	defer cancel()
-	open := c.direct(dst.Addr())
-	if !c.excluded(name) {
+	inspect := !c.excluded(name)
+	open := c.bypassDial(c.direct(dst.Addr()), name == "", inspect)
+	if inspect {
 		ips := c.resolve(ctx, name)
 		// Without a DNS match retain only the original destination.
 		for _, ip := range ips {

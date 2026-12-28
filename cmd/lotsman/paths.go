@@ -61,18 +61,7 @@ func (c *controller) choose(ips []netip.Addr, preferred *atomic.Pointer[netip.Ad
 				list[0], list[j] = list[j], list[0]
 			}
 		}
-		var err error
-		for _, a := range list {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			var conn net.Conn
-			conn, err = c.direct(a)(ctx)
-			if err == nil {
-				return conn, nil
-			}
-		}
-		return nil, err
+		return c.dialFirst(ctx, list, 250*time.Millisecond)
 	}
 }
 func (c *controller) observe(h string, backup bool, dial gate.Dial) gate.Dial {
@@ -127,6 +116,11 @@ func (c *controller) observe(h string, backup bool, dial gate.Dial) gate.Dial {
 			})
 			if repeat {
 				c.invalidate(h)
+				if c.cut && !backup && size >= 12000 {
+					if peer, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+						c.queueCut(h, peer.AddrPort().Addr().Unmap())
+					}
+				}
 			}
 		}}, nil
 	}

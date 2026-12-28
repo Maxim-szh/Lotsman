@@ -77,7 +77,7 @@ func rootSample(ctx context.Context, h string, dial gate.Dial, full bool) (fragm
 	return sampleBody(resp, full)
 }
 
-func (c *controller) verifyCut(ctx context.Context, h string, ips []netip.Addr, pin netip.Addr) bool {
+func (c *controller) verifyCut(ctx context.Context, h string, ips []netip.Addr, alt gate.Dial) bool {
 	if !c.cut || c.excluded(h) || len(ips) == 0 || len(ips) > 4 {
 		return false
 	}
@@ -116,7 +116,7 @@ func (c *controller) verifyCut(ctx context.Context, h string, ips []netip.Addr, 
 	if !valid || ctx.Err() != nil || c.excluded(h) {
 		return false
 	}
-	complete, ok := rootSample(ctx, h, c.alternate(pin), true)
+	complete, ok := rootSample(ctx, h, alt, true)
 	return ctx.Err() == nil && ok && complete.length == first.length && complete.prefix == first.prefix
 }
 func recentCut(t int64) bool { age := time.Now().Unix() - t; return age >= 0 && age <= 120 }

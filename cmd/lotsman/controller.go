@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"example.org/lotsman/gate"
+	"example.org/lotsman/internal/direct"
 	"example.org/lotsman/internal/netpath"
 	"example.org/lotsman/internal/relay"
 )
@@ -21,24 +22,33 @@ import (
 type lookupFunc func(context.Context, string, string) ([]netip.Addr, error)
 type checkFunc func(context.Context, string, gate.Dial) (bool, gate.Failure)
 type controller struct {
-	cutSlot        chan struct{}
-	dedicated      map[netip.Addr]string
-	cdn            map[string]bool
-	cut            bool
-	pair, assets   bool
-	jobs           chan related
-	discovered     atomic.Uint64
-	checkedRelated atomic.Uint64
-	connectOnly    map[string]bool
-	checks         chan verification
-	flush          chan struct{}
-	routeScope     string
-	persistHistory bool
-	policyFile     string
-	stats          history
-	monitor        bool
-	transport      string
-	settings       atomic.Pointer[options]
+	udpSessions, udpSent, udpReceived, udpDrops, udpErrors atomic.Uint64
+	quicFresh                                              map[netip.Addr]time.Time
+	quicConflict                                           map[netip.Addr]bool
+	extra                                                  []string
+	dnsMu                                                  sync.Mutex
+	flights                                                map[string]*dnsFlight
+	sharedDNS                                              atomic.Uint64
+	bypass                                                 atomic.Pointer[direct.List]
+	bypassError                                            atomic.Bool
+	cutSlot                                                chan struct{}
+	dedicated                                              map[netip.Addr]string
+	cdn                                                    map[string]bool
+	cut                                                    bool
+	pair, assets                                           bool
+	jobs                                                   chan related
+	discovered                                             atomic.Uint64
+	checkedRelated                                         atomic.Uint64
+	connectOnly                                            map[string]bool
+	checks                                                 chan verification
+	flush                                                  chan struct{}
+	routeScope                                             string
+	persistHistory                                         bool
+	policyFile                                             string
+	stats                                                  history
+	monitor                                                bool
+	transport                                              string
+	settings                                               atomic.Pointer[options]
 
 	controls          [2]string
 	exclude           []string
@@ -51,7 +61,8 @@ type controller struct {
 }
 
 func (c *controller) excluded(h string) bool {
-	if (c.connectOnly != nil && !c.connectOnly[h]) || c.current().Mode == "direct" || !netpath.Hostname(h) || slices.Contains(c.controls[:], h) {
+	b := c.bypass.Load()
+	if c.bypassError.Load() || direct.Protected(h) || (b != nil && b.Matches(h)) || (c.connectOnly != nil && !c.connectOnly[h]) || c.current().Mode == "direct" || !netpath.Hostname(h) || slices.Contains(c.controls[:], h) {
 		return true
 	}
 	for _, suffix := range c.exclude {
@@ -62,13 +73,14 @@ func (c *controller) excluded(h string) bool {
 	return false
 }
 
-func (c *controller) resolve(ctx context.Context, h string) []netip.Addr {
+func (c *controller) lookupPublic(ctx context.Context, h string) []netip.Addr {
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	ips, err := c.lookup(ctx, "ip4", h+".")
 	if err != nil || len(ips) > 8 {
 		return nil
 	}
+	ips = slices.Clone(ips)
 	for i, ip := range ips {
 		ips[i] = ip.Unmap()
 		if !netpath.Public(ips[i]) {
@@ -136,7 +148,9 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	reuse := func() { c.stats.Lock(); c.stats.total.TargetReuse++; c.stats.Unlock() }
 	if r := c.cache[key]; r != nil {
+		reuse()
 		return r, nil
 	}
 	prefix := h + "|" + pin.String() + "|"
@@ -153,15 +167,20 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 			}
 		}
 		if all {
+			reuse()
 			return previous, nil
 		}
 	}
+	c.stats.Lock()
+	c.stats.total.TargetMiss++
+	c.stats.Unlock()
+	alt, probe := c.backupFor(h, pin)
 	var winner atomic.Pointer[netip.Addr]
 	winner.Store(&pin)
 	var successful atomic.Bool
 	direct := func(ctx context.Context) gate.Failure {
 		addr, f := c.compare(ctx, h, ips)
-		if addr.IsValid() && c.verifyCut(ctx, h, ips, pin) {
+		if addr.IsValid() && c.verifyCut(ctx, h, ips, alt) {
 			successful.Store(false)
 			return gate.MatchingCutoff
 		}
@@ -171,7 +190,7 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 		}
 		return f
 	}
-	alt := c.alternate(pin)
+
 	// Removing addresses does not invalidate evidence for a surviving pin.
 	same := func(ctx context.Context) bool {
 		current := c.resolve(ctx, h)
@@ -186,7 +205,7 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 	scope := keyOf(c.routeScope + "|" + key)
 	var restore time.Time
 	saved := c.stats.get(h)
-	if saved.Confirmed == scope && saved.Expires > time.Now().Unix() && saved.Expires <= time.Now().Add(retention).Unix() {
+	if len(c.extra) == 0 && saved.Confirmed == scope && saved.Expires > time.Now().Unix() && saved.Expires <= time.Now().Add(retention).Unix() {
 		restore = time.Unix(saved.Expires, 0)
 	}
 	r, err := relay.New(relay.Target{Name: h, RestoreUntil: restore,
@@ -197,7 +216,7 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 		},
 		Schedule: func(owner *relay.Relay, verify func(context.Context, time.Time) bool) {
 			select {
-			case c.checks <- verification{h, key, scope, owner, verify, pin}:
+			case c.checks <- verification{h, key, scope, owner, verify, pin, alt}:
 			default:
 			}
 		},
@@ -227,7 +246,7 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 				if !same(ctx) {
 					return false
 				}
-				ok, _ := c.check(ctx, h, alt)
+				ok := probe(ctx)
 				if !ok && ctx.Err() == nil {
 					c.stats.Lock()
 					c.stats.total.BackupVeto++
@@ -248,4 +267,31 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 	c.queue = append(c.queue, key)
 	c.cache[key] = r
 	return r, nil
+}
+
+// A malformed update cannot relax the previous policy. Existing streams
+// are left intact, but new backup decisions require a valid policy.
+func (c *controller) reloadDirect(path string) bool {
+	next, err := direct.Read(path)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		c.bypass.Store(&next)
+	}
+	c.bypassError.Store(err != nil)
+	keep := c.queue[:0]
+	for _, k := range c.queue {
+		h, _, _ := strings.Cut(k, "|")
+		if !c.excluded(h) {
+			keep = append(keep, k)
+			continue
+		}
+		if r := c.cache[k]; r != nil {
+			r.Revoke()
+		}
+		delete(c.cache, k)
+		c.forgetLocked(h)
+	}
+	c.queue = keep
+	return err == nil
 }

@@ -1,0 +1,1 @@
+{"Replace":{"cmd/lotsman/http3_linux_test.go":"tests/http3/fixture.go.in"}}

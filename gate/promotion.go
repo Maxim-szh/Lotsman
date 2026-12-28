@@ -21,7 +21,9 @@ func (g *Gate) Promotion(h string, probes Probes) func(context.Context, time.Tim
 		if !current || ctx.Err() != nil {
 			return false
 		}
-		ok := round(ctx, probes) == cause && g.eligible(h)
+		observed := round(ctx, probes)
+		allowed := g.eligible(h)
+		ok := observed == cause && allowed
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		if ctx.Err() != nil || g.generation != version || !g.until.Equal(lease) || !g.now().Before(lease) {
@@ -30,6 +32,11 @@ func (g *Gate) Promotion(h string, probes Probes) func(context.Context, time.Tim
 		g.generation++
 		g.cause = Inconclusive
 		if !ok {
+			// Different transport errors can alternate. Both controls and
+			// the backup still passed. Keep only the original short lease.
+			if allowed && transportFailure(cause) && transportFailure(observed) {
+				return false
+			}
 			g.until = time.Time{}
 			return false
 		}

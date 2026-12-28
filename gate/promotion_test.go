@@ -43,6 +43,9 @@ func TestLeasePromotion(t *testing.T) {
 			if promote(t.Context(), until.Add(time.Hour)) {
 				t.Fatal("reused decision")
 			}
+			if g.Active("example.org") != (test == "changed" || test == "good") {
+				t.Fatal("temporary lease decision")
+			}
 			now = now.Add(6 * time.Minute)
 			if g.Active("example.org") != (test == "good") {
 				t.Fatal("expiry")
