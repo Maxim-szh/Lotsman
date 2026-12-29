@@ -23,6 +23,8 @@ jobs:
         working-directory: openwrt
         run: |
           node tests/controller.cjs
+          node tests/feed.cjs
+          sh -n root/usr/libexec/rpcd/luci.lotsmanfeed
           node tests/refresh.cjs
           sh tests/adapter.sh
           sh tests/service.sh

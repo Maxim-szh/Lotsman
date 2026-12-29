@@ -1,0 +1,7 @@
+{
+ "luci-app-lotsmanfeed": {
+   "description": "View Lotsman subscription status and run configured checks",
+   "read": {"ubus":{"luci.lotsmanfeed":["subscription"]}},
+   "write": {"ubus":{"luci.lotsmanfeed":["test_feed","sync_feed"]}}
+ }
+}

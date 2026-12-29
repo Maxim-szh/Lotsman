@@ -20,6 +20,7 @@ import (
 
 type relatedKey struct{}
 type related struct {
+	quic   bool
 	dial   gate.Dial
 	host   string
 	pin    netip.Addr
@@ -61,7 +62,7 @@ func (c *controller) queueCut(host string, ip netip.Addr) {
 	}
 	c.stats.update(host, func(e *evidence, n *counts) {
 		now := time.Now().Unix()
-		if e.LastBackup || e.Cuts < 2 || !recentCut(e.CutTime) || now-e.LastProbe < 30 {
+		if e.LastBackup || e.Cuts < 1 || !recentCut(e.CutTime) || now-e.LastProbe < 30 {
 			return
 		}
 		select {
@@ -89,11 +90,29 @@ func (c *controller) relatedWorker(ctx context.Context) {
 				ips := c.resolve(child, task.host)
 				if len(ips) > 0 {
 					pin := ips[0]
-					if task.pin.IsValid() {
-						state := c.stats.get(task.host)
-						if !slices.Contains(ips, task.pin) || len(ips) > 4 || state.Cuts < 2 || state.LastBackup || !recentCut(state.CutTime) {
+					if task.quic {
+						c.mu.Lock()
+						conflict := c.quicConflict[task.pin]
+						c.mu.Unlock()
+						if conflict || c.dedicated[task.pin] != task.host || !slices.Contains(ips, task.pin) {
 							cancel()
 							continue
+						}
+						pin = task.pin
+					} else if task.pin.IsValid() {
+						state := c.stats.get(task.host)
+						if !slices.Contains(ips, task.pin) || len(ips) > 4 || state.Cuts < 1 || state.LastBackup || !recentCut(state.CutTime) {
+							cancel()
+							continue
+						}
+						// An idle keep-alive is not evidence on its own. Reproduce the
+						// truncation independently before probing an alternate path.
+						if state.Cuts == 1 {
+							if !c.confirmIdle(child, task.host, task.pin, state) {
+								cancel()
+								continue
+							}
+							c.invalidate(task.host)
 						}
 						pin = task.pin
 					}

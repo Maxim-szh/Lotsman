@@ -50,6 +50,8 @@ The experimental `-quic-dedicated` option requires a guarded TPROXY client and o
 
 QUIC forwarding, IPv6, plain HTTP and recovery of established encrypted streams are outside this version. Some clients hide the target name or reuse an existing connection. The controller cannot identify the contents of encrypted responses. [MIT](LICENSE).
 
-## v0.2.5-beta
+## v0.3.0-beta
+
+The controller rechecks rotating CDN addresses, verifies interrupted HTML transfers and exports metrics over a local socket. [Configuration and limitations (Russian)](docs/controller.md).
 
 [Experimental HTTP/3 forwarding](docs/native-pilot.md) requires confirmed, dedicated IPv4 destinations. [Changelog](CHANGELOG.md).

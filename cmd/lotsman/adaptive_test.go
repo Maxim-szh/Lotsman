@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -187,7 +188,7 @@ func TestPolicyRestart(t *testing.T) {
 	if e := c.loadPolicy(f); e != nil {
 		t.Fatal(e)
 	}
-	c.api(request{Method: "apply", options: options{"careful", "direct"}})
+	c.api(request{Method: "apply", options: options{Profile: "careful", Mode: "direct"}})
 	restored := fixture(t)
 	if e := restored.loadPolicy(f); e != nil || restored.current().Mode != "direct" {
 		t.Fatal(e)
@@ -232,5 +233,102 @@ func TestConfirmedTLSStall(t *testing.T) {
 	r2, _ := c.target("example.com", []netip.Addr{ip}, ip)
 	if r == r2 {
 		t.Fatal("decision was retained")
+	}
+}
+
+func TestFastBudget(t *testing.T) {
+	c := fixture(t)
+	c.settings.Store(&options{Profile: "fast", Mode: "auto"})
+	if d, g := c.probeTiming(true); d != 1500*time.Millisecond || g != 250*time.Millisecond {
+		t.Fatal(d, g)
+	}
+	if d, _ := c.probeTiming(false); d != 3500*time.Millisecond {
+		t.Fatal("shortened confirmation")
+	}
+	for range 5 {
+		c.stats.sample(600 * time.Millisecond)
+	}
+	if d, g := c.probeTiming(true); d != 3500*time.Millisecond || g != 0 {
+		t.Fatal("shortened on slow link")
+	}
+}
+func TestExitPolicy(t *testing.T) {
+	c := fixture(t)
+	c.extra = []string{"127.0.0.1:1081"}
+	for _, idx := range []int{-1, 3, 2, 0} {
+		res := c.api(request{Method: "apply", options: options{Mode: "auto", Profile: "balanced", Exit: idx}})
+		saved, _ := res.(map[string]any)
+		if (saved["saved"] == true) != (idx == 0 || idx == 2) {
+			t.Fatal(idx)
+		}
+	}
+}
+
+func TestFastOutliers(t *testing.T) {
+	c := fixture(t)
+	c.settings.Store(&options{Profile: "fast", Mode: "auto"})
+	for range 5 {
+		c.stats.sample(80 * time.Millisecond)
+	}
+	c.stats.sample(2 * time.Second)
+	if d, _ := c.probeTiming(true); d != 1350*time.Millisecond {
+		t.Fatal(d)
+	}
+	c.stats.sample(time.Second)
+	if d, _ := c.probeTiming(true); d != 3500*time.Millisecond {
+		t.Fatal(d)
+	}
+}
+
+func TestControlRetry(t *testing.T) {
+	for _, tc := range []struct {
+		f    gate.Failure
+		want bool
+	}{{gate.EarlyReset, true}, {gate.Inconclusive, false}} {
+		c := fixture(t)
+		attempts := 0
+		c.check = func(context.Context, string, gate.Dial) (bool, gate.Failure) {
+			attempts++
+			return attempts == 2, tc.f
+		}
+		if c.control(c.controls[0])(t.Context()) != tc.want {
+			t.Fatal(tc.f, attempts)
+		}
+	}
+}
+
+func TestQuickPoolRetryBeforeForwarding(t *testing.T) {
+	c := fixture(t)
+	c.extra = []string{"127.0.0.1:1085"}
+	c.settings.Store(&options{Profile: "fast", Mode: "auto"})
+	var probes, opened atomic.Int32
+	c.alternate = func(netip.Addr) gate.Dial {
+		return func(context.Context) (net.Conn, error) {
+			opened.Add(1)
+			a, b := net.Pipe()
+			b.Close()
+			return a, nil
+		}
+	}
+	c.check = func(ctx context.Context, h string, _ gate.Dial) (bool, gate.Failure) {
+		if h != "example.com" {
+			return true, gate.Inconclusive
+		}
+		if ctx.Value(budgetKey{}) != nil {
+			return false, gate.EarlyReset
+		}
+		return probes.Add(1) > 2, gate.Inconclusive
+	}
+	r, err := c.target("example.com", []netip.Addr{ip}, ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := r.Open(context.WithValue(t.Context(), foregroundKey{}, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if !r.BackupActive() || probes.Load() < 4 || opened.Load() != 1 {
+		t.Fatal("missing confirmation or duplicate tunnel")
 	}
 }

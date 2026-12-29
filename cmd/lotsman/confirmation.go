@@ -21,6 +21,7 @@ type verification struct {
 	verify           func(context.Context, time.Time) bool
 	pin              netip.Addr
 	dial             gate.Dial
+	selected         func() int
 }
 
 func (c *controller) verifyRoute(ctx context.Context, v verification) {
@@ -51,6 +52,9 @@ func (c *controller) verifyRoute(ctx context.Context, v verification) {
 		return
 	}
 	c.stats.update(v.host, func(e *evidence, n *counts) { n.Promoted++; e.Confirmed = v.scope; e.Expires = until.Unix() })
+	if len(c.extra) > 0 && c.dedicated[v.pin] == v.host && v.selected != nil {
+		c.quicBindings[v.pin] = quicBinding{v.owner, v.selected}
+	}
 	c.flushSoon()
 	if c.assets && rootPeer(v.host) != "" {
 		select {
@@ -84,7 +88,7 @@ func (c *controller) background(ctx context.Context) func() {
 			}
 		})
 	}
-	if c.pair || c.assets || c.cut {
+	if c.pair || c.assets || c.cut || c.detect {
 		for range 2 {
 			wg.Go(func() { c.relatedWorker(ctx) })
 		}

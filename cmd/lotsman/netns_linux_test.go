@@ -53,6 +53,7 @@ func TestNamespace(t *testing.T) {
 	if err != nil || len(links) != 1 || links[0].Name != "lo" || links[0].Flags&net.FlagUp != 0 {
 		t.Fatal("unexpected namespace")
 	}
+	checkClassifier(t)
 	run := func(input string, command string, args ...string) {
 		cmd := exec.Command(command, args...)
 		cmd.Stdin = strings.NewReader(input)
@@ -211,6 +212,36 @@ func testQUICPackets(t *testing.T) {
 	v1 := "\xc2\x00\x00\x00\x01"
 	v2 := "\xd1\x6b\x33\x43\xcf"
 	send(v1, 1200, true)
+	ctl := fixture(t)
+	ctl.jobs = make(chan related, 2)
+	if e := ctl.configureQUIC(config{guarded: true, client: client.String(), detect: true, quic: "example.com=" + ip.String()}); e != nil {
+		t.Fatal(e)
+	}
+	if e := ctl.watchQUIC(t.Context(), true); e != nil {
+		t.Fatal(e)
+	}
+	defer ctl.watchQUIC(context.Background(), false)
+	if e := lease(client); e != nil {
+		t.Fatal(e)
+	}
+	seen := map[netip.Addr]time.Time{}
+	send(v1, 1199, true)
+	if e := ctl.readHints(t.Context(), seen); e != nil || len(ctl.jobs) != 0 {
+		t.Fatal("short datagram", e)
+	}
+	send(v2, 1200, true)
+	send(v1, 1200, true)
+	for range 2 {
+		if e := ctl.readHints(t.Context(), seen); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if len(ctl.jobs) != 1 || len(ctl.quicSet()) != 0 {
+		t.Fatal("hint handling")
+	}
+	if job := <-ctl.jobs; !job.quic || job.pin != ip {
+		t.Fatal("invalid job")
+	}
 	if err := updateLease(client, func() []netip.Addr { return []netip.Addr{ip} }); err != nil {
 		t.Fatal(err)
 	}

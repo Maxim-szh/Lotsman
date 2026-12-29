@@ -1,0 +1,35 @@
+#!/bin/sh
+set -eu
+case "${1:-}/${2:-}" in
+ list/) echo '{"subscription":{},"test_feed":{},"sync_feed":{}}'; exit 0 ;;
+ call/subscription|call/test_feed|call/sync_feed)
+  umask 077
+  hook=/etc/lotsmanctl/refresh
+  dir=/var/run/lotsman-feed
+  if ! test -x "$hook"; then echo '{"state":"disabled"}'; exit 0; fi
+  if test "$2" = subscription; then
+   state=$(cat "$dir/state" 2>/dev/null || :)
+   case "$state" in checking|applying|checked|updated|failed) ;; *) state=idle;;esac
+   case "$state" in
+    checking|applying) if (exec 8>"$dir/lock"; flock -n 8); then state=failed; fi ;;
+   esac
+   printf '{"state":"%s"}\n' "$state"
+   exit 0
+  fi
+  mkdir -p "$dir"
+  exec 8>"$dir/lock"
+  if ! flock -n 8; then echo '{"state":"busy"}'; exit 0; fi
+  if test "$2" = test_feed; then action=dry; state=checking; else action=run; state=applying; fi
+  echo "$state" >"$dir/state"
+  setsid sh -c '
+   result=failed
+   if "$1" "$2"; then
+    if test "$2" = dry; then result=checked; else result=updated; fi
+   fi
+   echo "$result" >"$3/next"
+   mv "$3/next" "$3/state"
+  ' refresh "$hook" "$action" "$dir" </dev/null >/dev/null 2>&1 &
+  printf '{"state":"%s"}\n' "$state"
+  exit 0 ;;
+ *) exit 1 ;;
+esac

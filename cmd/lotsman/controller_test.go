@@ -430,3 +430,14 @@ func TestDirectAccounting(t *testing.T) {
 		t.Fatal("incorrect private aggregate")
 	}
 }
+
+func TestResolverScope(t *testing.T) {
+	for _, ep := range []string{"1.1.1.1:5353", "127.0.0.1:1080", "127.0.0.1:18082", "127.0.0.1:53", "localhost:5354", "127.0.0.1:15354"} {
+		cfg := baseConfig()
+		cfg.lookupDNS = ep
+		_, err := cfg.build()
+		if (err == nil) != (ep == "127.0.0.1:15354") {
+			t.Fatal(ep)
+		}
+	}
+}

@@ -3,13 +3,15 @@ package main
 import (
 	"context"
 	"example.org/lotsman/gate"
+	"example.org/lotsman/internal/netpath"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 )
 
 func TestGroupScope(t *testing.T) {
-	for _, extra := range []string{"127.0.0.1:1080", "0.0.0.0:1082", "127.0.0.1:1081,127.0.0.1:1081", "127.0.0.1:18082", "127.0.0.1:8081,127.0.0.1:8082,127.0.0.1:8083"} {
+	for _, extra := range []string{"127.0.0.1:1080", "0.0.0.0:1082", "127.0.0.1:1081,127.0.0.1:1081", "127.0.0.1:18082", "127.0.0.1:8081,127.0.0.1:8082,127.0.0.1:8083,127.0.0.1:8084,127.0.0.1:8085,127.0.0.1:8086"} {
 		cfg := baseConfig()
 		cfg.extra = extra
 		if _, err := cfg.build(); err == nil {
@@ -17,7 +19,7 @@ func TestGroupScope(t *testing.T) {
 		}
 	}
 	cfg := baseConfig()
-	cfg.extra = "127.0.0.1:8081"
+	cfg.extra = "127.0.0.1:8081,127.0.0.1:8082,127.0.0.1:8083,127.0.0.1:8084,127.0.0.1:8085"
 	if _, err := cfg.build(); err != nil {
 		t.Fatal(err)
 	}
@@ -99,5 +101,76 @@ func TestLiveRecovery(t *testing.T) {
 	p.check = func(context.Context, gate.Dial) bool { return false }
 	if a, err = p.dial(t.Context()); err == nil || a != nil {
 		t.Fatal("unverified exit")
+	}
+}
+
+func TestManualExitDoesNotFallback(t *testing.T) {
+	c := fixture(t)
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	c.extra = []string{l.Addr().String()}
+	used := false
+	c.alternate = func(netip.Addr) gate.Dial {
+		return func(context.Context) (net.Conn, error) {
+			used = true
+			return nil, net.ErrClosed
+		}
+	}
+	c.settings.Store(&options{Profile: "balanced", Mode: "auto", Exit: 2})
+	open, _, _ := c.backupFor("example.com", ip)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if a, err := open(ctx); err == nil || a != nil || used {
+		t.Fatal("unapproved fallback")
+	}
+	c.settings.Store(&options{Profile: "balanced", Mode: "auto", Exit: 1})
+	open, _, _ = c.backupFor("example.com", ip)
+	if _, err := open(t.Context()); err == nil || !used {
+		t.Fatal("missing primary")
+	}
+}
+
+func TestStalledSOCKSReply(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	// A connected listener that never replies to the SOCKS greeting.
+	stalled, err := netpath.Alternate(l.Addr().String(), "", ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := false
+	good := func(context.Context) (net.Conn, error) { a, b := net.Pipe(); b.Close(); return a, nil }
+	p := exitPool{connectBudget: 100 * time.Millisecond, exits: []exitState{{dial: stalled}, {dial: good}}, check: func(ctx context.Context, d gate.Dial) bool {
+		a, e := d(ctx)
+		if e != nil {
+			return false
+		}
+		a.Close()
+		checked = true
+		return true
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	conn, err := p.dial(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if !checked || p.preferred != 1 || p.exits[0].failures != 1 {
+		t.Fatal("missing verified failover")
+	}
+}
+
+func TestCanceledOpenDoesNotPenalizeExit(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	p := exitPool{exits: []exitState{{dial: func(context.Context) (net.Conn, error) { cancel(); return nil, context.Canceled }}, {}}}
+	if _, err := p.dial(ctx); err != context.Canceled || p.exits[0].failures != 0 {
+		t.Fatal("cancellation counted as failure")
 	}
 }

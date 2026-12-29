@@ -17,6 +17,7 @@ import (
 )
 
 type options struct {
+	Exit    int    `json:"exit"`
 	Profile string `json:"profile"`
 	Mode    string `json:"mode"`
 }
@@ -33,7 +34,7 @@ func (c *controller) current() options {
 	if o := c.settings.Load(); o != nil {
 		return *o
 	}
-	return options{"balanced", "auto"}
+	return options{Mode: "auto", Profile: "balanced"}
 }
 func (o options) scale(d time.Duration) time.Duration {
 	switch o.Profile {
@@ -55,13 +56,15 @@ func (c *controller) api(q request) any {
 		t := c.timeout()
 		c.stats.Lock()
 		defer c.stats.Unlock()
-		return map[string]any{"settings": c.current(), "dns_shared": c.sharedDNS.Load(),
-			"udp_sessions": c.udpSessions.Load(), "udp_tx": c.udpSent.Load(), "udp_rx": c.udpReceived.Load(), "udp_drops": c.udpDrops.Load(), "udp_errors": c.udpErrors.Load(), "assets": c.discovered.Load(), "related": c.checkedRelated.Load(), "counts": c.stats.total, "entries": len(c.stats.entries), "timeout_ms": t.Milliseconds(), "latency_ms": c.stats.latency.Milliseconds(), "persistent": c.persistHistory, "save_error": c.stats.persistError, "transport": c.transport, "version": version}
+		return map[string]any{"settings": c.current(), "exit_count": len(c.extra) + 1, "dns_shared": c.sharedDNS.Load(),
+			"quic_hints": c.quicHints.Load(), "quic_hint_errors": c.quicHintErrors.Load(), "udp_unanswered": c.udpUnanswered.Load(), "udp_sessions": c.udpSessions.Load(), "udp_tx": c.udpSent.Load(), "udp_rx": c.udpReceived.Load(), "udp_drops": c.udpDrops.Load(), "udp_errors": c.udpErrors.Load(), "assets": c.discovered.Load(), "related": c.checkedRelated.Load(), "counts": c.stats.total, "entries": len(c.stats.entries), "timeout_ms": t.Milliseconds(), "latency_ms": c.stats.latency.Milliseconds(), "persistent": c.persistHistory, "save_error": c.stats.persistError, "transport": c.transport, "version": version}
 	case "preview", "apply":
-		if !q.options.valid() {
+		if !q.options.valid() || q.Exit < 0 || q.Exit > len(c.extra)+1 {
 			return bad
 		}
 		if q.Method == "apply" {
+			c.applyMu.Lock()
+			defer c.applyMu.Unlock()
 			if c.policyFile != "" && writePolicy(c.policyFile, q.options) != nil {
 				return map[string]bool{"write_error": true}
 			}
@@ -147,6 +150,10 @@ func command(path, method string) error {
 	if err := privateDir(filepath.Dir(path)); err != nil {
 		return err
 	}
+	metrics := method == "metrics"
+	if metrics {
+		method = "status"
+	}
 	var q request
 	if method != "status" {
 		if err := json.NewDecoder(io.LimitReader(os.Stdin, 1024)).Decode(&q); err != nil {
@@ -166,6 +173,9 @@ func command(path, method string) error {
 	var data json.RawMessage
 	if err = json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&data); err != nil {
 		return err
+	}
+	if metrics {
+		return writeMetrics(os.Stdout, data)
 	}
 	_, err = fmt.Println(string(data))
 	return err
@@ -214,7 +224,7 @@ func (c *controller) loadPolicy(path string) error {
 		return err
 	}
 	var o options
-	if json.Unmarshal(b, &o) != nil || !o.valid() {
+	if json.Unmarshal(b, &o) != nil || !o.valid() || o.Exit < 0 || o.Exit > len(c.extra)+1 {
 		return os.ErrInvalid
 	}
 	c.settings.Store(&o)

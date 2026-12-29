@@ -87,6 +87,9 @@ func (c *controller) observe(h string, backup bool, dial gate.Dial) gate.Dial {
 		var idle time.Duration
 		if c.cut && !backup {
 			idle = 8 * time.Second
+			if c.current().Profile == "fast" {
+				idle = min(idle, max(3*time.Second, 10*c.stats.fastBase()))
+			}
 		}
 		return &observed{Conn: conn, idle: idle, note: func(size int64, end error) {
 			repeat := false
@@ -94,6 +97,11 @@ func (c *controller) observe(h string, backup bool, dial gate.Dial) gate.Dial {
 				if (errors.Is(end, syscall.ECONNRESET) || errors.Is(end, syscall.ETIMEDOUT)) && size >= 4096 && size <= 65536 {
 					kb := size / 1024
 					n.Cuts++
+					if errors.Is(end, syscall.ETIMEDOUT) {
+						n.BodyIdle++
+					} else {
+						n.BodyReset++
+					}
 					if recentCut(e.CutTime) && e.LastBackup == backup && e.Cuts > 0 && kb >= e.LastKB-1 && kb <= e.LastKB+1 {
 						e.Cuts++
 						n.Repeated++
@@ -116,7 +124,9 @@ func (c *controller) observe(h string, backup bool, dial gate.Dial) gate.Dial {
 			})
 			if repeat {
 				c.invalidate(h)
-				if c.cut && !backup && size >= 12000 {
+			}
+			if repeat || errors.Is(end, syscall.ETIMEDOUT) || errors.Is(end, syscall.ECONNRESET) {
+				if c.cut && !backup && size >= 12000 && size <= 65536 {
 					if peer, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
 						c.queueCut(h, peer.AddrPort().Addr().Unmap())
 					}

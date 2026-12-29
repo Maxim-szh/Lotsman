@@ -25,14 +25,20 @@ type fragment struct {
 }
 
 func sampleBody(r *http.Response, full bool) (fragment, bool) {
+	// For chunked HTTP/1.1 the final chunk and a complete document
+	// must both be present on the alternate path. Never trust a bare EOF.
+	chunked := r.ContentLength == -1 && len(r.TransferEncoding) == 1 && r.TransferEncoding[0] == "chunked"
 	typ, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || typ != "text/html" || r.StatusCode != 200 || r.Header.Get("Cf-Mitigated") != "" ||
-		r.Header.Get("Content-Encoding") != "" || r.ContentLength < 20000 || r.ContentLength > 2<<20 {
+		r.Header.Get("Content-Encoding") != "" || (!chunked && r.ContentLength < 20000) || r.ContentLength > 2<<20 {
 		return fragment{}, false
 	}
 	limit := int64(65537)
 	if full {
 		limit = r.ContentLength + 1
+		if chunked {
+			limit = (2 << 20) + 1
+		}
 	}
 	b, err := io.ReadAll(io.LimitReader(r.Body, limit))
 	n := int64(len(b))
@@ -40,11 +46,11 @@ func sampleBody(r *http.Response, full bool) (fragment, bool) {
 		return fragment{}, false
 	}
 	if full {
-		if err != nil || n != r.ContentLength || !bytes.Contains(bytes.ToLower(b[n-4096:]), []byte("</html>")) {
+		if err != nil || n < 20000 || n > 2<<20 || (!chunked && n != r.ContentLength) || !bytes.Contains(bytes.ToLower(b[n-4096:]), []byte("</html>")) {
 			return fragment{}, false
 		}
 	} else {
-		if n > 65536 || n+8192 > r.ContentLength || bytes.Contains(bytes.ToLower(b), []byte("</html>")) {
+		if n > 65536 || (!chunked && n+8192 > r.ContentLength) || bytes.Contains(bytes.ToLower(b), []byte("</html>")) {
 			return fragment{}, false
 		}
 		var ne net.Error
@@ -54,6 +60,13 @@ func sampleBody(r *http.Response, full bool) (fragment, bool) {
 	}
 	return fragment{sha256.Sum256(b[:8192]), r.ContentLength, n}, true
 }
+func completeMatch(part, full fragment) bool {
+	if part.prefix != full.prefix || full.received < part.received+8192 {
+		return false
+	}
+	return part.length == -1 || part.length == full.received
+}
+
 func rootSample(ctx context.Context, h string, dial gate.Dial, full bool) (fragment, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 2400*time.Millisecond)
 	defer cancel()
@@ -75,6 +88,35 @@ func rootSample(ctx context.Context, h string, dial gate.Dial, full bool) (fragm
 	}
 	defer resp.Body.Close()
 	return sampleBody(resp, full)
+}
+
+func (c *controller) confirmIdle(ctx context.Context, h string, pin netip.Addr, old evidence) bool {
+	if c.excluded(h) || c.protectedIP(pin) || !c.cut {
+		return false
+	}
+	select {
+	case c.cutSlot <- struct{}{}:
+		defer func() { <-c.cutSlot }()
+	default:
+		return false
+	}
+	f, ok := rootSample(ctx, h, c.direct(pin), false)
+	matched := false
+	c.stats.update(h, func(e *evidence, n *counts) {
+		if e.Cuts != 1 || e.LastBackup || e.CutTime != old.CutTime || !recentCut(e.CutTime) {
+			return
+		}
+		// TLS framing and response headers contribute to the observed wire size.
+		delta := e.LastKB*1024 - f.received
+		if !ok || ctx.Err() != nil || delta < -1024 || delta > 8192 {
+			n.BodyUnconfirmed++
+			return
+		}
+		e.Cuts++
+		n.Repeated++
+		matched = true
+	})
+	return matched
 }
 
 func (c *controller) verifyCut(ctx context.Context, h string, ips []netip.Addr, alt gate.Dial) bool {
@@ -104,19 +146,38 @@ func (c *controller) verifyCut(ctx context.Context, h string, ips []netip.Addr, 
 	}
 	var first fragment
 	valid := true
+	var largest int64
 	for i := range ips {
 		v := <-ch
 		if i == 0 {
 			first = v.f
 		}
-		if !v.ok || v.f.prefix != first.prefix || v.f.length != first.length || v.f.received-first.received > 1024 || first.received-v.f.received > 1024 {
+		largest = max(largest, v.f.received)
+		// For a chunked document compare the decoded prefix, not chunk boundaries.
+		tolerance := int64(1024)
+		if first.length == -1 {
+			tolerance = 4096
+		}
+		if !v.ok || v.f.prefix != first.prefix || v.f.length != first.length || v.f.received-first.received > tolerance || first.received-v.f.received > tolerance {
 			valid = false
 		}
 	}
 	if !valid || ctx.Err() != nil || c.excluded(h) {
+		c.stats.Lock()
+		c.stats.total.BodyUnconfirmed++
+		c.stats.Unlock()
 		return false
 	}
+	first.received = largest
 	complete, ok := rootSample(ctx, h, alt, true)
-	return ctx.Err() == nil && ok && complete.length == first.length && complete.prefix == first.prefix
+	verified := ctx.Err() == nil && ok && completeMatch(first, complete)
+	c.stats.Lock()
+	if verified {
+		c.stats.total.BodyVerified++
+	} else {
+		c.stats.total.BodyUnconfirmed++
+	}
+	c.stats.Unlock()
+	return verified
 }
 func recentCut(t int64) bool { age := time.Now().Unix() - t; return age >= 0 && age <= 120 }

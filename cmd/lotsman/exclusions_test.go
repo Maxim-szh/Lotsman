@@ -32,3 +32,19 @@ func TestReloadDirect(t *testing.T) {
 		t.Fatal("recovery")
 	}
 }
+
+func TestEndpointReload(t *testing.T) {
+	c := fixture(t)
+	h := "example.com"
+	dial, _, _ := c.backupFor(h, ip)
+	path := filepath.Join(t.TempDir(), "deny")
+	if os.WriteFile(path, []byte(ip.String()+"\n"), 0600) != nil || !c.reloadDirect(path) || !c.protectedIP(ip) {
+		t.Fatal("missing IP exclusion")
+	}
+	if conn, err := dial(t.Context()); err == nil || conn != nil {
+		t.Fatal("old dial allowed")
+	}
+	if c.excluded(h) {
+		t.Fatal("IP treated as a host rule")
+	}
+}

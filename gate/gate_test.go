@@ -155,3 +155,28 @@ func TestTransportTieBreak(t *testing.T) {
 		})
 	}
 }
+
+func TestObservedOverlap(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	g := New(h, func() bool { return true })
+	p := valid()
+	started := make(chan struct{}, 2)
+	p.Direct = func(context.Context) Failure { started <- struct{}{}; return TLSStall }
+	first := true
+	p.Alternate = func(ctx context.Context) bool {
+		if !first {
+			return true
+		}
+		first = false
+		select {
+		case <-started:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	if !g.ConfirmObserved(ctx, h, p, 250*time.Millisecond, TLSStall) || !g.Active(h) {
+		t.Fatal("second direct observation waited for alternate")
+	}
+}
