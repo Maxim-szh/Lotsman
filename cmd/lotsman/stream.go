@@ -8,7 +8,9 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"example.org/lotsman/gate"
@@ -63,6 +65,55 @@ func (c *controller) bypassDial(dial gate.Dial, missing, mismatch bool) gate.Dia
 	}
 }
 
+// Never add an unverified destination to a CDN answer. A second lookup
+// can recover a rotating answer, but cannot override a protected address.
+func (c *controller) resolveDestination(ctx context.Context, h string, pin netip.Addr) []netip.Addr {
+	if c.excluded(h) || c.protectedIP(pin) || !netpath.Public(pin) {
+		return nil
+	}
+	ips := c.resolve(ctx, h)
+	if len(ips) == 0 || slices.Contains(ips, pin) {
+		return ips
+	}
+	retry, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
+	defer cancel()
+	fresh := c.resolve(retry, h)
+	if !slices.Contains(fresh, pin) || c.excluded(h) || c.protectedIP(pin) {
+		return nil
+	}
+	c.stats.Lock()
+	c.stats.total.DNSRecovered++
+	c.stats.Unlock()
+	return fresh
+}
+
+// On a DNS veto re-evaluate a changed public set once, using the same
+// client deadline and the same pinned IP. No client data has been sent.
+func (c *controller) openPinned(ctx context.Context, h string, pin netip.Addr, ips []netip.Addr, r *relay.Relay) (net.Conn, error) {
+	var changed atomic.Bool
+	check := context.WithValue(ctx, rotationKey{}, &changed)
+	if err := r.Prepare(check); err != nil {
+		return nil, err
+	}
+	if changed.Load() && !r.BackupActive() && ctx.Err() == nil {
+		fresh := c.resolveDestination(ctx, h, pin)
+		if slices.Contains(fresh, pin) && !slices.Equal(fresh, ips) {
+			replacement, err := c.target(h, fresh, pin)
+			if err != nil {
+				return nil, err
+			}
+			if replacement != r {
+				c.stats.Lock()
+				c.stats.total.DNSRechecks++
+				c.stats.Unlock()
+				return replacement.Open(ctx)
+			}
+		}
+		return c.bypassDial(c.direct(pin), false, true)(ctx)
+	}
+	return r.Open(ctx)
+}
+
 func (c *controller) stream(client net.Conn, dst netip.AddrPort) {
 	defer client.Close()
 	if dst.Port() != 443 || !netpath.Public(dst.Addr()) {
@@ -72,10 +123,10 @@ func (c *controller) stream(client net.Conn, dst netip.AddrPort) {
 	c.noteDestination(name, dst.Addr())
 	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 	defer cancel()
-	inspect := !c.excluded(name)
+	inspect := !c.excluded(name) && !c.protectedIP(dst.Addr())
 	open := c.bypassDial(c.direct(dst.Addr()), name == "", inspect)
 	if inspect {
-		ips := c.resolve(ctx, name)
+		ips := c.resolveDestination(ctx, name, dst.Addr())
 		// Without a DNS match retain only the original destination.
 		for _, ip := range ips {
 			if ip == dst.Addr() {
@@ -83,7 +134,8 @@ func (c *controller) stream(client net.Conn, dst netip.AddrPort) {
 				if err != nil {
 					return
 				}
-				open = r.Open
+				open = func(ctx context.Context) (net.Conn, error) { return c.openPinned(ctx, name, ip, ips, r) }
+				ctx = context.WithValue(ctx, foregroundKey{}, true)
 				break
 			}
 		}

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -29,6 +30,8 @@ import (
 )
 
 type config struct {
+	lookupDNS                                            string
+	detect                                               bool
 	relayUDP                                             bool
 	extra                                                string
 	ingress, sports, destinations                        string
@@ -107,7 +110,7 @@ func (cfg config) build() (*controller, error) {
 		}
 		seen := map[string]bool{cfg.socks: true}
 		for _, ep := range strings.Split(cfg.extra, ",") {
-			if seen[ep] || !netpath.Loopback(ep) || sameListener(cfg.listen, ep) || len(c.extra) >= 2 {
+			if seen[ep] || !netpath.Loopback(ep) || sameListener(cfg.listen, ep) || len(c.extra) >= 5 {
 				return nil, invalid
 			}
 			seen[ep] = true
@@ -148,6 +151,19 @@ func (cfg config) build() (*controller, error) {
 	c.pair = cfg.pair
 	c.assets = cfg.assets
 	c.lookup = net.DefaultResolver.LookupNetIP
+	if cfg.lookupDNS != "" {
+		if !netpath.Loopback(cfg.lookupDNS) || sameListener(cfg.listen, cfg.lookupDNS) || cfg.socks == cfg.lookupDNS || slices.Contains(c.extra, cfg.lookupDNS) {
+			return nil, invalid
+		}
+		resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			if network != "udp" && network != "tcp" {
+				return nil, os.ErrInvalid
+			}
+			return (&net.Dialer{}).DialContext(ctx, network+"4", cfg.lookupDNS)
+		}}
+		c.lookup = resolver.LookupNetIP
+		c.routeScope = keyOf(c.routeScope + "|" + cfg.lookupDNS)
+	}
 	c.controls = [2]string{cfg.a, cfg.b}
 	// Three simultaneous names can each have eight public addresses.
 	// Always use the same bound, even with peer discovery disabled.
@@ -156,8 +172,14 @@ func (cfg config) build() (*controller, error) {
 	c.direct = func(ip netip.Addr) gate.Dial {
 		t := c.timeout()
 		dd := *d
-		dd.Timeout = t
-		return netpath.DialIP(&dd, ip)
+		return func(ctx context.Context) (net.Conn, error) {
+			attempt := dd
+			attempt.Timeout = t
+			if budget, ok := ctx.Value(budgetKey{}).(time.Duration); ok && budget >= 1300*time.Millisecond {
+				attempt.Timeout = min(t, budget-100*time.Millisecond)
+			}
+			return netpath.DialIP(&attempt, ip)(ctx)
+		}
 	}
 	c.alternate = func(ip netip.Addr) gate.Dial {
 		return func(ctx context.Context) (net.Conn, error) {
@@ -215,20 +237,22 @@ func (c *controller) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		http.Error(w, "unavailable", 502)
 		return
 	}
-	r.ServeHTTP(w, q)
+	r.ServeHTTP(w, q.WithContext(context.WithValue(q.Context(), foregroundKey{}, true)))
 }
 
-const version = "v0.2.5-beta"
+const version = "v0.3.0-beta"
 
 func run() error {
 	showVersion := flag.Bool("version", false, "print Lotsman version and exit")
 	policy := flag.String("policy", "", "optional profile file in owner-only directory")
 	state := flag.String("history", "", "optional history file inside owner-only directory")
 	socket := flag.String("admin", "", "private Unix control socket")
-	method := flag.String("ctl", "", "status, diagnose, recheck, preview or apply")
+	method := flag.String("ctl", "", "status, metrics, diagnose, recheck, preview or apply")
 	var cfg config
 	flag.BoolVar(&cfg.guarded, "nft-lease", false, "maintain the dedicated ip lotsman active TPROXY set")
-	flag.BoolVar(&cfg.relayUDP, "quic-relay", false, "forward UDP/443 on dedicated confirmed targets via a single UDP-capable exit")
+	flag.StringVar(&cfg.lookupDNS, "lookup-dns", "", "optional loopback DNS for controller verification only")
+	flag.BoolVar(&cfg.detect, "quic-detect", false, "schedule checks from dedicated QUIC Initial destinations")
+	flag.BoolVar(&cfg.relayUDP, "quic-relay", false, "forward UDP/443 on dedicated confirmed targets via a confirmed UDP-capable exit")
 	flag.StringVar(&cfg.quic, "quic-dedicated", "", "opt-in TPROXY fallback for confirmed host=dedicated-IPv4 pairs")
 	flag.StringVar(&cfg.cdn, "cdn-hosts", "", "exact external asset hosts eligible for independent checks")
 	flag.BoolVar(&cfg.cut, "verify-cuts", false, "verify repeated post-TLS interruptions with anonymous public root GETs")
@@ -243,7 +267,7 @@ func run() error {
 	flag.StringVar(&cfg.client, "tproxy-client", "", "enable Linux TPROXY for exact private IPv4 clients separated by commas")
 	flag.StringVar(&cfg.device, "vpn-interface", "", "existing Linux tunnel device")
 	flag.StringVar(&cfg.direct, "direct-interface", "", "optional physical device for direct connections")
-	flag.StringVar(&cfg.extra, "socks-extra", "", "up to two more local SOCKS5 endpoints separated by commas")
+	flag.StringVar(&cfg.extra, "socks-extra", "", "up to five more local SOCKS5 endpoints separated by commas")
 	flag.StringVar(&cfg.socks, "socks", "", "local SOCKS5 address without credentials")
 	flag.StringVar(&cfg.a, "control-a", "", "first independent HTTPS control")
 	flag.StringVar(&cfg.b, "control-b", "", "second independent HTTPS control")

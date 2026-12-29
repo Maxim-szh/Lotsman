@@ -36,6 +36,13 @@ func (c *controller) transparent(ctx context.Context, cfg config) (result error)
 			targets = c.quicSet
 		}
 		lost := func() { ln.Close() }
+		if cfg.detect {
+			stopWatch, e := c.discoverQUIC(ctx)
+			if e != nil {
+				return e
+			}
+			defer stopWatch()
+		}
 		if cfg.relayUDP {
 			closeUDP, e := c.startUDP(ctx, cfg, lost)
 			if e != nil {

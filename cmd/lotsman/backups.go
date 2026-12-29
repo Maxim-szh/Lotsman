@@ -19,11 +19,12 @@ type exitState struct {
 	until    time.Time
 }
 type exitPool struct {
-	mu         sync.Mutex
-	exits      []exitState
-	preferred  int
-	recovering chan struct{}
-	check      func(context.Context, gate.Dial) bool
+	mu            sync.Mutex
+	exits         []exitState
+	preferred     int
+	recovering    chan struct{}
+	connectBudget time.Duration
+	check         func(context.Context, gate.Dial) bool
 }
 
 func (p *exitPool) record(i int, ok bool, now time.Time) {
@@ -72,7 +73,7 @@ func (p *exitPool) selectExit(ctx context.Context, skip int) bool {
 				case <-ctx.Done():
 					results <- -1
 					return
-				case <-time.After(200 * time.Millisecond):
+				case <-time.After(time.Duration(rank) * 200 * time.Millisecond):
 				}
 			}
 			var attempted atomic.Bool
@@ -103,18 +104,41 @@ func (p *exitPool) selectExit(ctx context.Context, skip int) bool {
 	}
 	return false
 }
+
+// Limit the entire SOCKS negotiation, including the CONNECT reply. The
+// underlying TCP dial timeout only covers the connection to the local proxy.
+func (p *exitPool) open(ctx context.Context, i int) (net.Conn, error) {
+	budget := p.connectBudget
+	if budget <= 0 {
+		budget = 3 * time.Second
+	}
+	attempt, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	conn, err := p.exits[i].dial(attempt)
+	if err == nil {
+		err = attempt.Err()
+	}
+	if err != nil {
+		if conn != nil {
+			conn.Close()
+		}
+		return nil, err
+	}
+	if conn == nil {
+		return nil, gate.ErrKeep
+	}
+	return conn, nil
+}
+
 func (p *exitPool) dial(ctx context.Context) (net.Conn, error) {
 	p.mu.Lock()
 	i := p.preferred
 	blocked := time.Now().Before(p.exits[i].until)
 	p.mu.Unlock()
 	if !blocked {
-		conn, err := p.exits[i].dial(ctx)
+		conn, err := p.open(ctx, i)
 		if err == nil {
 			return conn, nil
-		}
-		if conn != nil {
-			conn.Close()
 		}
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -150,18 +174,26 @@ func (p *exitPool) dial(ctx context.Context) (net.Conn, error) {
 	if !allowed || ctx.Err() != nil {
 		return nil, gate.ErrKeep
 	}
-	conn, err := p.exits[j].dial(ctx)
+	conn, err := p.open(ctx, j)
 	if err != nil && ctx.Err() == nil {
 		p.record(j, false, time.Now())
 	}
 	return conn, err
 }
 
-func (c *controller) backupFor(h string, pin netip.Addr) (gate.Dial, func(context.Context) bool) {
-	alt := c.alternate(pin)
+func (c *controller) backupFor(h string, pin netip.Addr) (gate.Dial, func(context.Context) bool, func() int) {
+	guard := func(d gate.Dial) gate.Dial {
+		return func(ctx context.Context) (net.Conn, error) {
+			if c.excluded(h) || c.protectedIP(pin) {
+				return nil, net.ErrClosed
+			}
+			return d(ctx)
+		}
+	}
+	alt := guard(c.alternate(pin))
 	check := func(ctx context.Context, d gate.Dial) bool { ok, _ := c.check(ctx, h, d); return ok }
 	if len(c.extra) == 0 {
-		return alt, func(ctx context.Context) bool { return check(ctx, alt) }
+		return alt, func(ctx context.Context) bool { return check(ctx, alt) }, func() int { return 0 }
 	}
 	p := &exitPool{exits: []exitState{{dial: alt}}, check: check}
 	for _, endpoint := range c.extra {
@@ -172,7 +204,33 @@ func (c *controller) backupFor(h string, pin netip.Addr) (gate.Dial, func(contex
 			}
 			return dial(ctx)
 		}
-		p.exits = append(p.exits, exitState{dial: d})
+		p.exits = append(p.exits, exitState{dial: guard(d)})
 	}
-	return p.dial, p.probe
+	if idx := c.current().Exit; idx > 0 {
+		chosen := p.exits[idx-1].dial
+		return chosen, func(ctx context.Context) bool { return check(ctx, chosen) }, func() int { return idx - 1 }
+	}
+	if c.current().Profile == "fast" {
+		p.connectBudget = 1500 * time.Millisecond
+	}
+	// A recent winner only changes probe order. Every destination still
+	// needs its own validated TLS handshake.
+	p.preferred = int(c.exitHint.Load()) % len(p.exits)
+	probe := func(ctx context.Context) bool {
+		if !p.probe(ctx) {
+			return false
+		}
+		p.mu.Lock()
+		c.exitHint.Store(uint32(p.preferred))
+		p.mu.Unlock()
+		return true
+	}
+	return p.dial, probe, func() int {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if time.Now().Before(p.exits[p.preferred].until) {
+			return -1
+		}
+		return p.preferred
+	}
 }

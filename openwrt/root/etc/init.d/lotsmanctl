@@ -26,7 +26,7 @@ start_lotsman_dns() {
 
 start_service() {
  local dns_enabled socks_extra direct_file enabled listen a b vpn socks direct except history client lease
- local quic_relay site_pair discover_assets verify_cuts cdn_hosts quic_dedicated tproxy_only connect_only
+ local quic_detect quic_relay site_pair discover_assets verify_cuts cdn_hosts quic_dedicated tproxy_only connect_only
  config_load lotsmanctl
  config_get_bool dns_enabled dns enabled 0
  if [ "$dns_enabled" = 1 ]; then
@@ -50,6 +50,7 @@ start_service() {
  config_get_bool discover_assets main discover_assets 0
  config_get_bool verify_cuts main verify_cuts 0
  config_get cdn_hosts main cdn_hosts
+ config_get_bool quic_detect main quic_detect 0
  config_get_bool quic_relay main quic_relay 0
  config_get quic_dedicated main quic_dedicated
  config_get tproxy_only main tproxy_only
@@ -65,6 +66,7 @@ start_service() {
  [ "$discover_assets" = 1 ] && procd_append_param command -discover-assets
  [ "$verify_cuts" = 1 ] && procd_append_param command -verify-cuts
  [ -n "$cdn_hosts" ] && procd_append_param command -cdn-hosts "$cdn_hosts"
+ [ "$quic_detect" = 1 ] && procd_append_param command -quic-detect
  [ "$quic_relay" = 1 ] && procd_append_param command -quic-relay
  [ -n "$quic_dedicated" ] && procd_append_param command -quic-dedicated "$quic_dedicated"
  [ -n "$tproxy_only" ] && procd_append_param command -tproxy-only "$tproxy_only"

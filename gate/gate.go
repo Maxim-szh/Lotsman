@@ -105,7 +105,7 @@ func (g *Gate) ConfirmAfter(ctx context.Context, h string, p Probes, gap time.Du
 	return g.confirm(ctx, h, p, min(3*time.Second, max(250*time.Millisecond, gap)))
 }
 func (g *Gate) confirm(ctx context.Context, h string, p Probes, gap time.Duration) bool {
-	return g.compareRounds(ctx, h, p, p, gap)
+	return g.compareRounds(ctx, h, p, p, gap, false)
 }
 
 // ConfirmObserved completes the first round with controls and backup,
@@ -117,13 +117,13 @@ func (g *Gate) ConfirmObserved(ctx context.Context, h string, p Probes, gap time
 	}
 	initial := p
 	initial.Direct = func(context.Context) Failure { return hint }
-	return g.compareRounds(ctx, h, initial, p, min(3*time.Second, max(250*time.Millisecond, gap)))
+	return g.compareRounds(ctx, h, initial, p, min(3*time.Second, max(250*time.Millisecond, gap)), transportFailure(hint))
 }
 func transportFailure(f Failure) bool {
 	return f == EarlyReset || f == TLSStall || f == ConnectTimeout || f == MixedTransport
 }
 
-func (g *Gate) compareRounds(ctx context.Context, h string, initial, p Probes, gap time.Duration) bool {
+func (g *Gate) compareRounds(ctx context.Context, h string, initial, p Probes, gap time.Duration, overlap bool) bool {
 	if !g.eligible(h) {
 		return false
 	}
@@ -136,19 +136,52 @@ func (g *Gate) compareRounds(ctx context.Context, h string, initial, p Probes, g
 	g.running = true
 	g.mu.Unlock()
 	defer func() { g.mu.Lock(); g.running = false; g.mu.Unlock() }()
+	// With an observed transport failure the first direct probe is already
+	// complete. Overlap its independent repeat with controls and backup TLS.
+	// No alternate connection is attempted before an actual direct failure.
+	next := p
+	if overlap {
+		child, cancel := context.WithCancel(ctx)
+		defer cancel()
+		result := make(chan Failure, 1)
+		go func() {
+			select {
+			case <-child.Done():
+				return
+			case <-time.After(gap):
+			}
+			if !g.eligible(h) || child.Err() != nil {
+				result <- Inconclusive
+				return
+			}
+			bounded, stop := context.WithTimeout(child, 5*time.Second)
+			defer stop()
+			result <- p.Direct(bounded)
+		}()
+		next.Direct = func(wait context.Context) Failure {
+			select {
+			case <-wait.Done():
+				return Inconclusive
+			case f := <-result:
+				return f
+			}
+		}
+	}
 	first := round(ctx, initial)
 	if first == Inconclusive {
 		return false
 	}
-	select {
-	case <-ctx.Done():
-		return false
-	case <-time.After(gap):
+	if !overlap {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(gap):
+		}
 	}
 	if !g.eligible(h) || ctx.Err() != nil {
 		return false
 	}
-	second := round(ctx, p)
+	second := round(ctx, next)
 	if second != first {
 		// A reset and a timeout can alternate on the same connection path.
 		// Permit one tie-break only after two fully validated transport failures.

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -46,15 +45,6 @@ func originalUDP(oob []byte) netip.AddrPort {
 	return netip.AddrPort{}
 }
 
-// Only a v1/v2 Initial may start a new flow. Payload remains encrypted.
-func initialQUIC(b []byte) bool {
-	if len(b) < 1200 {
-		return false
-	}
-	v := binary.BigEndian.Uint32(b[1:5])
-	return (b[0]&0xf0 == 0xc0 && v == 1) || (b[0]&0xf0 == 0xd0 && v == 0x6b3343cf)
-}
-
 type udpTuple struct{ client, dest netip.AddrPort }
 type udpInput struct {
 	k udpTuple
@@ -65,6 +55,18 @@ type packetLink interface {
 	Receive([]byte) ([]byte, error)
 	Close()
 }
+
+// An established QUIC connection cannot silently move to another SOCKS exit.
+type pinnedUDP struct {
+	packetLink
+	endpoint, primary string
+}
+
+func (p pinnedUDP) valid(c *controller, dst netip.Addr) bool {
+	endpoint, ok := c.udpEndpoint(dst, p.primary)
+	return ok && endpoint == p.endpoint
+}
+
 type udpOpen func(context.Context, netip.Addr) (packetLink, error)
 
 // A single dispatcher owns both maps. At most 16 client tuples can
@@ -184,7 +186,9 @@ func (c *controller) udpSession(ctx context.Context, k udpTuple, q <-chan []byte
 			}
 		}
 	}()
-	timer := time.NewTimer(45 * time.Second)
+	// Retransmitted Initial packets must not extend an unanswered session.
+	answered := false
+	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	refresh := time.NewTicker(15 * time.Second)
 	defer refresh.Stop()
@@ -195,13 +199,21 @@ func (c *controller) udpSession(ctx context.Context, k udpTuple, q <-chan []byte
 		case <-ctx.Done():
 			return nil
 		case <-timer.C:
+			if !answered && ctx.Err() == nil {
+				c.udpUnanswered.Add(1)
+			}
 			return nil
 		case e := <-readErr:
 			return e
 		case <-activity:
+			answered = true
 			timer.Reset(45 * time.Second)
 		case <-policy.C:
-			if !slices.Contains(c.quicSet(), dst) {
+			if p, ok := link.(pinnedUDP); ok {
+				if !p.valid(c, dst) {
+					return nil
+				}
+			} else if !slices.Contains(c.quicSet(), dst) {
 				return nil
 			}
 		case <-refresh.C:
@@ -213,7 +225,9 @@ func (c *controller) udpSession(ctx context.Context, k udpTuple, q <-chan []byte
 				return e
 			}
 			c.udpSent.Add(1)
-			timer.Reset(45 * time.Second)
+			if answered {
+				timer.Reset(45 * time.Second)
+			}
 		}
 	}
 }
@@ -234,7 +248,20 @@ func (c *controller) startUDP(ctx context.Context, cfg config, lost func()) (fun
 	go func() {
 		defer close(done)
 		if e := c.serveUDP(ctx, ln, clients, func(ctx context.Context, ip netip.Addr) (packetLink, error) {
-			return netpath.AlternateUDP(ctx, cfg.socks, cfg.device, ip)
+			endpoint, ok := c.udpEndpoint(ip, cfg.socks)
+			if !ok {
+				return nil, errors.New("UDP route no longer confirmed")
+			}
+			l, err := netpath.AlternateUDP(ctx, endpoint, cfg.device, ip)
+			if err != nil {
+				return nil, err
+			}
+			p := pinnedUDP{l, endpoint, cfg.socks}
+			if !p.valid(c, ip) {
+				l.Close()
+				return nil, errors.New("UDP exit changed during setup")
+			}
+			return p, nil
 		}); e != nil && ctx.Err() == nil {
 			lost()
 		}

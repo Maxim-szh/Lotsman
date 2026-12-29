@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -26,8 +27,8 @@ func TestRelayGuard(t *testing.T) {
 		t.Fatal(e)
 	}
 	cfg.extra = "127.0.0.1:1085"
-	if _, e := cfg.build(); e == nil {
-		t.Fatal("ambiguous UDP exit")
+	if _, e := cfg.build(); e != nil {
+		t.Fatal(e)
 	}
 }
 
@@ -104,11 +105,27 @@ func testRelay(t *testing.T) {
 		}
 		return s
 	}
+	// A non-QUIC datagram to the same address must still reach its original socket.
+	plain, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 443)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinary := dial(client)
+	plain.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := ordinary.Write([]byte("ordinary")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	n, _, err := plain.ReadFromUDP(buf)
+	plain.Close()
+	ordinary.Close()
+	if err != nil || string(buf[:n]) != "ordinary" {
+		t.Fatalf("unrelated UDP intercepted: %v", err)
+	}
 	for i, header := range []string{"\xc3\x00\x00\x00\x01", "\xd1\x6b\x33\x43\xcf"} {
 		s := dial([]netip.Addr{client, other}[i])
 		defer s.Close()
-		msg := make([]byte, 1200)
-		copy(msg, header)
+		msg := initialPacket(header)
 		for _, pkt := range [][]byte{msg, {0x41, 0x01, 0x13}} {
 			s.SetDeadline(time.Now().Add(time.Second))
 			if _, err := s.Write(pkt); err != nil {
@@ -125,8 +142,7 @@ func testRelay(t *testing.T) {
 	bypass := dial(unselected)
 	defer bypass.Close()
 	bypass.SetDeadline(time.Now().Add(150 * time.Millisecond))
-	msg := make([]byte, 1200)
-	copy(msg, "\xc1\x00\x00\x00\x01")
+	msg := initialPacket("\xc1\x00\x00\x00\x01")
 	if _, e := bypass.Write(msg); e != nil {
 		t.Fatal(e)
 	}
@@ -136,4 +152,35 @@ func testRelay(t *testing.T) {
 	if c.udpSessions.Load() != 2 {
 		t.Fatal("flow isolation")
 	}
+}
+
+type silentLink struct{ *loopLink }
+
+func (l silentLink) Send([]byte) error { return nil }
+
+func TestUnansweredUDP(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := relayFixture(t)
+		l := &loopLink{make(chan []byte, 2), make(chan struct{})}
+		q := make(chan []byte, 1)
+		done := make(chan error, 1)
+		go func() {
+			done <- c.udpSession(t.Context(), udpTuple{dest: netip.AddrPortFrom(ip, 443)}, q, nil, func(context.Context, netip.Addr) (packetLink, error) { return silentLink{l}, nil })
+		}()
+		synctest.Wait()
+		time.Sleep(4 * time.Second)
+		if c.udpUnanswered.Load() != 0 {
+			t.Fatal("early timeout")
+		}
+		q <- []byte{1}
+		synctest.Wait()
+		time.Sleep(1100 * time.Millisecond)
+		synctest.Wait()
+		if c.udpSent.Load() != 1 || c.udpUnanswered.Load() != 1 {
+			t.Fatal("retry extended unanswered session")
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

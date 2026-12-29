@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -29,11 +30,12 @@ type evidence struct {
 	Cuts       int
 }
 type counts struct {
-	DirectExcluded, DirectNoName, DirectDNSMismatch                             uint64
-	Promoted, TemporaryOnly, PromotionRejected, TargetReuse, TargetMiss         uint64
-	CutQueued, CutDropped                                                       uint64
-	QueueVeto, DNSVeto, ControlVeto, BackupVeto                                 uint64
-	Direct, Backup, Failed, Resets, Timeouts, TLSStalls, Cuts, Repeated, Checks uint64
+	DNSRechecks, DNSRecovered, BodyIdle, BodyReset, BodyVerified, BodyUnconfirmed uint64
+	DirectExcluded, DirectNoName, DirectDNSMismatch                               uint64
+	Promoted, TemporaryOnly, PromotionRejected, TargetReuse, TargetMiss           uint64
+	CutQueued, CutDropped                                                         uint64
+	QueueVeto, DNSVeto, ControlVeto, BackupVeto                                   uint64
+	Direct, Backup, Failed, Resets, Timeouts, TLSStalls, Cuts, Repeated, Checks   uint64
 }
 type history struct {
 	sync.Mutex
@@ -41,6 +43,7 @@ type history struct {
 	total        counts
 	latency      time.Duration
 	samples      int
+	recent       [5]time.Duration
 	dirty        bool
 	persistError bool
 }
@@ -93,8 +96,22 @@ func (m *history) sample(d time.Duration) {
 	} else {
 		m.latency = (7*m.latency + d) / 8
 	}
+	m.recent[m.samples%len(m.recent)] = d
 	m.samples++
 }
+
+// Ignore one isolated high latency sample but slow down on two recent spikes.
+func (m *history) fastBase() time.Duration {
+	m.Lock()
+	defer m.Unlock()
+	if m.samples < len(m.recent) {
+		return 250 * time.Millisecond
+	}
+	window := m.recent
+	slices.Sort(window[:])
+	return window[len(window)-2]
+}
+
 func (m *history) timing() (time.Duration, time.Duration) {
 	m.Lock()
 	defer m.Unlock()
