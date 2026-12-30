@@ -16,7 +16,7 @@ import (
 var label = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 func Hostname(h string) bool {
-	return PublicName(h) && !strings.HasSuffix(h, ".ru") && !strings.HasSuffix(h, ".su")
+	return PublicName(h)
 }
 
 func PublicName(h string) bool {

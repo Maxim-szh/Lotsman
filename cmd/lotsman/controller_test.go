@@ -65,7 +65,7 @@ func TestGuard(t *testing.T) {
 	}
 	c := fixture(t)
 	c.exclude = []string{"example.com"}
-	for _, h := range []string{"a.example.com", "example.com", "site.ru", "local.lan", "1.1.1.1", c.controls[0]} {
+	for _, h := range []string{"a.example.com", "example.com", "site.internal", "local.lan", "1.1.1.1", c.controls[0]} {
 		if !c.excluded(h) {
 			t.Fatal(h)
 		}
