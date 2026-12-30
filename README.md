@@ -31,7 +31,7 @@ go mod download
 go test ./...
 go run ./cmd/assets < examples/page.html
 ```
-
+ 
 Анализатор выведет два имени без путей и параметров запросов.
 
 ```text
