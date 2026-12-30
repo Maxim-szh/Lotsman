@@ -79,7 +79,7 @@ func Protected(host string) bool {
 		}
 		if !more {
 			switch head {
-			case "ru", "su", "xn--p1ai", "internal", "home", "localhost", "local", "lan", "arpa", "invalid":
+			case "xn--p1ai", "internal", "home", "localhost", "local", "lan", "arpa", "invalid":
 				return true
 			}
 			return false

@@ -16,7 +16,7 @@ type snapshot struct {
 }
 
 func reserved(h string) bool {
-	for _, suffix := range []string{".ru", ".su", ".xn--p1ai", ".internal", ".home", ".localhost", ".invalid"} {
+	for _, suffix := range []string{".xn--p1ai", ".internal", ".home", ".localhost", ".invalid"} {
 		if strings.HasSuffix(h, suffix) {
 			return true
 		}

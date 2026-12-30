@@ -21,7 +21,7 @@ func TestRestrictions(t *testing.T) {
 			t.Fatal(s)
 		}
 	}
-	for _, s := range []string{"example.ru", "example.local", "10.0.0.1", "example.org/path", "user@host.test", "*.org"} {
+	for _, s := range []string{"example.internal", "example.local", "10.0.0.1", "example.org/path", "user@host.test", "*.org"} {
 		if hostname(s) {
 			t.Fatal(s)
 		}

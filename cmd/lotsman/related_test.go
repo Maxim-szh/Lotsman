@@ -10,7 +10,7 @@ import (
 )
 
 func TestRootPeer(t *testing.T) {
-	for h, want := range map[string]string{"example.org": "www.example.org", "www.example.co.uk": "example.co.uk", "img.example.com": "", "co.uk": "", "example.ru": "", "www.github.io": "", "home.local": ""} {
+	for h, want := range map[string]string{"example.org": "www.example.org", "www.example.co.uk": "example.co.uk", "img.example.com": "", "co.uk": "", "example.internal": "", "www.github.io": "", "home.local": ""} {
 		if got := rootPeer(h); got != want {
 			t.Errorf("%s => %s", h, got)
 		}
@@ -20,7 +20,7 @@ func TestDiscoveryIsolation(t *testing.T) {
 	c := fixture(t)
 	c.jobs = make(chan related, 8)
 	c.exclude = []string{"ads.example.org"}
-	c.dependencies("example.org", strings.NewReader(`<script src="https://ads.example.org/ad.js"></script><img src="https://other.example.net/img.png"><script src="https://cdn.example.org/public.js"></script><img src="https://cdn.example.org/x.jpg"><img src="https://img.example.ru/x.png">`))
+	c.dependencies("example.org", strings.NewReader(`<script src="https://ads.example.org/ad.js"></script><img src="https://other.example.net/img.png"><script src="https://cdn.example.org/public.js"></script><img src="https://cdn.example.org/x.jpg"><img src="https://img.example.internal/x.png">`))
 	if len(c.jobs) != 1 || (<-c.jobs).host != "cdn.example.org" || c.discovered.Load() != 3 {
 		t.Fatal("unexpected dependency scope")
 	}

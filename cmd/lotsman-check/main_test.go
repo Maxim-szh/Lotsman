@@ -24,7 +24,7 @@ func sample(n int) job {
 }
 
 func TestGuard(t *testing.T) {
-	for _, s := range []string{"example.ru 4 2 8 8.8.8.8", "name.local 4 2 8 8.8.8.8", "example.org 5 2 8 8.8.8.8", "example.org 4 2 8 8.8.8.8 8.8.8.8", "example.org 4 2 8 127.0.0.1", "example.org 4 2 8 198.18.1.1", "example.org 4 2 8 10.1.2.3", "example.org 4 2 8 ::1"} {
+	for _, s := range []string{"example.internal 4 2 8 8.8.8.8", "name.local 4 2 8 8.8.8.8", "example.org 5 2 8 8.8.8.8", "example.org 4 2 8 8.8.8.8 8.8.8.8", "example.org 4 2 8 127.0.0.1", "example.org 4 2 8 198.18.1.1", "example.org 4 2 8 10.1.2.3", "example.org 4 2 8 ::1"} {
 		if _, ok := parse(strings.Fields(s)); ok {
 			t.Fatalf("accepted %q", s)
 		}
