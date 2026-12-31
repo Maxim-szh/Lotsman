@@ -61,7 +61,7 @@ func TestDoH(t *testing.T) {
 		if bad && r != nil {
 			t.Fatal("bad answer accepted")
 		}
-		if !bad && (r == nil || r.Id != 431 || r.Answer[0].Header().Ttl != 30) {
+		if !bad && (r == nil || r.Id != 431 || r.Answer[0].Header().Ttl != 3600) {
 			t.Fatal("answer mismatch")
 		}
 	}

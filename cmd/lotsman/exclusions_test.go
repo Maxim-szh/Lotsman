@@ -48,3 +48,21 @@ func TestEndpointReload(t *testing.T) {
 		t.Fatal("IP treated as a host rule")
 	}
 }
+
+func TestTwoLetterZonesFollowOperatorPolicy(t *testing.T) {
+	c := fixture(t)
+	for a := 'a'; a <= 'z'; a++ {
+		for b := 'a'; b <= 'z'; b++ {
+			zone := string([]rune{a, b})
+			h := "public.example." + zone
+			c.exclude = nil
+			if c.excluded(h) {
+				t.Fatalf("implicit exclusion for %s", zone)
+			}
+			c.exclude = []string{zone}
+			if !c.excluded(h) || c.excluded(h+"x") {
+				t.Fatalf("invalid suffix match for %s", zone)
+			}
+		}
+	}
+}

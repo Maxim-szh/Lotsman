@@ -40,19 +40,28 @@ table ip lotsman {
   type filter hook input priority -20; policy accept;
   iifname != "lo" meta l4proto {tcp, udp} th dport 18082 drop
  }
+ chain udp_confirmed {
+  ip daddr @quic_relay udp dport 443 ct state new udp length >= 1208 @th,64,8 & 0xf0 == 0xc0 @th,72,32 0x00000001 add @udp_fresh { ip saddr . ip daddr . udp sport }
+  ip daddr @quic_relay udp dport 443 ct state new udp length >= 1208 @th,64,8 & 0xf0 == 0xd0 @th,72,32 0x6b3343cf add @udp_fresh { ip saddr . ip daddr . udp sport }
+  ip daddr @quic_relay udp dport 443 ip saddr . ip daddr . udp sport @udp_fresh update @udp_fresh { ip saddr . ip daddr . udp sport } counter tproxy to :18082 meta mark set 0x4c53 accept
+ }
+ chain tcp_confirmed {
+  tcp dport 443 ct state new tcp flags & (syn | ack) == syn add @fresh { ip saddr . ip daddr . tcp sport }
+  tcp dport 443 ip saddr . ip daddr . tcp sport @fresh update @fresh { ip saddr . ip daddr . tcp sport } counter tproxy to :18082 meta mark set 0x4c53 accept
+ }
  chain pre {
   type filter hook prerouting priority mangle; policy accept;
   iifname != "br-lan" return
   meta mark != 0 return
   ip saddr != @active return
   fib daddr type != unicast return
+  # Only an explicitly leased lab alias can enter the UDP relay here.
+  ip daddr { 198.19.255.0/24, 172.31.254.0/24 } tcp dport 443 ip daddr @quic_relay jump tcp_confirmed
+  ip daddr { 198.19.255.0/24, 172.31.254.0/24 } udp dport 443 ip daddr @quic_relay jump udp_confirmed
   ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 } return
   ip daddr @quic_watch udp dport 443 udp length >= 1208 @th,64,8 & 0xf0 == 0xc0 @th,72,32 0x00000001 update @quic_seen { ip daddr }
   ip daddr @quic_watch udp dport 443 udp length >= 1208 @th,64,8 & 0xf0 == 0xd0 @th,72,32 0x6b3343cf update @quic_seen { ip daddr }
-  ip daddr @quic_relay udp dport 443 ct state new udp length >= 1208 @th,64,8 & 0xf0 == 0xc0 @th,72,32 0x00000001 add @udp_fresh { ip saddr . ip daddr . udp sport }
-  ip daddr @quic_relay udp dport 443 ct state new udp length >= 1208 @th,64,8 & 0xf0 == 0xd0 @th,72,32 0x6b3343cf add @udp_fresh { ip saddr . ip daddr . udp sport }
-  ip daddr @quic_relay udp dport 443 ip saddr . ip daddr . udp sport @udp_fresh update @udp_fresh { ip saddr . ip daddr . udp sport } counter tproxy to :18082 meta mark set 0x4c53 accept
-  tcp dport 443 ct state new tcp flags & (syn | ack) == syn add @fresh { ip saddr . ip daddr . tcp sport }
-  tcp dport 443 ip saddr . ip daddr . tcp sport @fresh update @fresh { ip saddr . ip daddr . tcp sport } counter tproxy to :18082 meta mark set 0x4c53 accept
+  udp dport 443 ip daddr @quic_relay jump udp_confirmed
+  tcp dport 443 jump tcp_confirmed
  }
 }

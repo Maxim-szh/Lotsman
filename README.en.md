@@ -42,7 +42,7 @@ Linux TPROXY requires manual policy routing and nftables for a single test clien
 
 ## Limits and licence
 
-The controller supports HTTPS over TCP/IPv4 on port 443. OpenWrt installation currently requires a source build.
+The controller supports HTTPS over TCP/IPv4 on port 443. An experimental OpenWrt 25.12 APK targets aarch64_cortex-a53. Check /etc/apk/arch before testing. Do not install over a manual deployment.
 
 Optional checks are disabled by default. Use `-site-pair` for independent apex and www checks. With `-discover-assets`, the controller fetches a public root page after confirmation and checks up to three related hosts. External hosts require an exact entry in `-cdn-hosts`. With `-verify-cuts`, repeated interruptions can trigger separate root GETs to compare a truncated response against a complete one. No browser cookies or paths are copied.
 
@@ -50,7 +50,7 @@ The experimental `-quic-dedicated` option requires a guarded TPROXY client and o
 
 QUIC forwarding, IPv6, plain HTTP and recovery of established encrypted streams are outside this version. Some clients hide the target name or reuse an existing connection. The controller cannot identify the contents of encrypted responses. [MIT](LICENSE).
 
-## v0.3.0-beta
+## v0.4.0-beta
 
 The controller rechecks rotating CDN addresses, verifies interrupted HTML transfers and exports metrics over a local socket. [Configuration and limitations (Russian)](docs/controller.md).
 

@@ -15,6 +15,7 @@ import (
 )
 
 type Target struct {
+	VerifiedDirect    func() bool
 	Suspect           func(context.Context)
 	RestoreUntil      time.Time
 	Schedule          func(*Relay, func(context.Context, time.Time) bool)
@@ -128,7 +129,11 @@ func (r *Relay) decide(ctx context.Context) error {
 		}
 		r.mu.Lock()
 		if ctx.Err() == nil && !r.gate.Active(r.target.Name) {
-			r.directUntil = time.Now().Add(5 * time.Second)
+			ttl := 5 * time.Second
+			if r.target.VerifiedDirect != nil && r.target.VerifiedDirect() {
+				ttl = 30 * time.Second
+			}
+			r.directUntil = time.Now().Add(ttl)
 		}
 		r.probing = nil
 		close(wait)
@@ -169,6 +174,9 @@ func (r *Relay) Open(ctx context.Context) (net.Conn, error) {
 		if c != nil {
 			c.Close()
 		}
+		if !alt && ctx.Err() == nil {
+			r.ForgetDirect()
+		}
 		if alt && ctx.Err() == nil && (err != nil || c == nil) && r.target.Allowed() {
 			r.outcome(false, time.Now())
 			if r.target.Failed != nil {
@@ -200,6 +208,11 @@ func (s activity) Read(p []byte) (int, error) {
 }
 
 func (r *Relay) ServeHTTP(w http.ResponseWriter, q *http.Request) {
+	r.ServeWithDial(w, q, r.Open)
+}
+
+// ServeWithDial retains CONNECT validation and admission limits during a DNS refresh.
+func (r *Relay) ServeWithDial(w http.ResponseWriter, q *http.Request, open gate.Dial) {
 	w.Header().Set("Connection", "close")
 	authority := net.JoinHostPort(r.target.Name, "443")
 	if q.Method != http.MethodConnect || q.ProtoMajor != 1 || q.RequestURI != authority || q.Host != authority || q.ContentLength != 0 || len(q.TransferEncoding) != 0 || !r.target.Allowed() {
@@ -213,7 +226,7 @@ func (r *Relay) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 		return
 	}
-	ServeTunnel(w, q, r.Open)
+	ServeTunnel(w, q, open)
 }
 
 // ServeTunnel receives an already validated CONNECT request.
@@ -255,15 +268,42 @@ func Bridge(client, upstream net.Conn, reader io.Reader) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, err := io.Copy(upstream, activity{reader, client, upstream})
+		_, err := copyStream(upstream, activity{reader, client, upstream})
 		if t, ok := upstream.(interface{ CloseWrite() error }); ok && err == nil {
 			t.CloseWrite()
 		} else {
 			upstream.Close()
 		}
 	}()
-	io.Copy(client, activity{upstream, client, upstream})
+	copyStream(client, activity{upstream, client, upstream})
 	client.Close()
 	upstream.Close()
 	<-done
+}
+
+// ForgetDirect expires only the positive path hint. An active alternate is unaffected.
+func (r *Relay) ForgetDirect() {
+	r.mu.Lock()
+	r.directUntil = time.Time{}
+	r.mu.Unlock()
+}
+
+// Hide TCPConn.ReadFrom so it cannot allocate another 32 KiB fallback buffer.
+// A small bounded free list avoids retaining peak concurrency after a burst.
+var idleBuffers = make(chan *[16384]byte, 8)
+
+func copyStream(dst io.Writer, src activity) (int64, error) {
+	var buf *[16384]byte
+	select {
+	case buf = <-idleBuffers:
+	default:
+		buf = new([16384]byte)
+	}
+	n, err := io.CopyBuffer(struct{ io.Writer }{dst}, src, buf[:])
+	clear(buf[:])
+	select {
+	case idleBuffers <- buf:
+	default:
+	}
+	return n, err
 }

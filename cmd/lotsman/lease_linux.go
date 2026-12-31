@@ -55,7 +55,22 @@ func keepTargets(ctx context.Context, client netip.Addr, targets func() []netip.
 	return maintainLease(ctx, client, targets, lost, false)
 }
 func maintainLease(ctx context.Context, client netip.Addr, targets func() []netip.Addr, lost func(), relay bool, extra ...netip.Addr) (func(), error) {
-	if err := applyLease(client, targets, relay, extra...); err != nil {
+	return maintainPublishedLease(ctx, client, targets, lost, relay, nil, extra...)
+}
+func maintainPublishedLease(ctx context.Context, client netip.Addr, targets func() []netip.Addr, lost func(), relay bool, publish func([]netip.Addr, time.Time), extra ...netip.Addr) (func(), error) {
+	renew := func() error {
+		if publish == nil || targets == nil {
+			return applyLease(client, targets, relay, extra...)
+		}
+		started := time.Now()
+		current := targets()
+		if err := applyLease(client, func() []netip.Addr { return current }, relay, extra...); err != nil {
+			return err
+		}
+		publish(current, started)
+		return nil
+	}
+	if err := renew(); err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -70,7 +85,7 @@ func maintainLease(ctx context.Context, client netip.Addr, targets func() []neti
 				applyLease(netip.Addr{}, targets, relay)
 				return
 			case <-ticker.C:
-				if applyLease(client, targets, relay, extra...) != nil {
+				if renew() != nil {
 					if lost != nil {
 						lost()
 					}

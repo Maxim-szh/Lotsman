@@ -76,7 +76,27 @@ func localAssociate(t *testing.T, server net.Addr) string {
 }
 
 func labHTTP3(t *testing.T) {
+	t.Run("dedicated", func(t *testing.T) { labTransfer(t, ip) })
+	t.Run("staged", func(t *testing.T) { labTransfer(t, privateAliases.Addr().Next()) })
+	t.Run("shared", func(t *testing.T) { labTransfer(t, netip.MustParseAddr("198.19.255.1")) })
+}
+
+func labTransfer(t *testing.T, dest netip.Addr) {
 	c, client := relayFixture(t)
+	if dest != ip {
+		cfg := aliasConfig("example.com=" + dest.String() + "@" + ip.String() + ",example.org=" + dest.Next().String() + "@" + ip.String())
+		if privateAliases.Contains(dest) {
+			cfg.aliasPlanPath = "test"
+		}
+		if err := c.configureQUIC(cfg); err != nil {
+			t.Fatal(err)
+		}
+		c.noteDNS("example.com", []netip.Addr{ip})
+		c.noteDNS("example.org", []netip.Addr{ip})
+		if set := c.quicSet(); len(set) != 1 || set[0] != dest {
+			t.Fatal("unexpected shared route")
+		}
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
 	defer cancel()
 	cert := httptest.NewTLSServer(http.NotFoundHandler())
@@ -97,11 +117,14 @@ func labHTTP3(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer stop()
-	release, e := maintainLease(ctx, client, c.quicSet, func() { t.Error("lease lost") }, true)
+	release, e := maintainPublishedLease(ctx, client, c.quicSet, func() { t.Error("lease lost") }, true, c.publishAliases)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer release()
+	if dest != ip {
+		checkAliasDNS(t, c, dest)
+	}
 	src, e := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(client, 0)))
 	if e != nil {
 		t.Fatal(e)
@@ -109,7 +132,7 @@ func labHTTP3(t *testing.T) {
 	defer src.Close()
 	tr := http3.Transport{TLSClientConfig: cert.Client().Transport.(*http.Transport).TLSClientConfig.Clone(), Dial: func(ctx context.Context, _ string, tc *tls.Config, qc *quic.Config) (*quic.Conn, error) {
 		tc.ServerName = "example.com"
-		return quic.Dial(ctx, src, net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 443)), tc, qc)
+		return quic.Dial(ctx, src, net.UDPAddrFromAddrPort(netip.AddrPortFrom(dest, 443)), tc, qc)
 	}}
 	defer tr.Close()
 	req, _ := http.NewRequestWithContext(ctx, "GET", "https://example.com/", nil)

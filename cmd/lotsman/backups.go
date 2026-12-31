@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,7 +40,7 @@ func (p *exitPool) record(i int, ok bool, now time.Time) {
 	}
 	e.failures++
 	if e.failures >= 2 {
-		e.until = now.Add(30 * time.Second)
+		e.until = now.Add((30 * time.Second) << min(e.failures-2, 3))
 	}
 }
 func (p *exitPool) eligible(now time.Time) []int {
@@ -52,6 +53,8 @@ func (p *exitPool) eligible(now time.Time) []int {
 			order = append(order, i)
 		}
 	}
+	// Stable order keeps the preferred exit first among equally healthy paths.
+	slices.SortStableFunc(order, func(i, j int) int { return p.exits[i].failures - p.exits[j].failures })
 	return order
 }
 func (p *exitPool) probe(ctx context.Context) bool { return p.selectExit(ctx, -1) }

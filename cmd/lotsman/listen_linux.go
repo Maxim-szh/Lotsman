@@ -50,7 +50,17 @@ func (c *controller) transparent(ctx context.Context, cfg config) (result error)
 			}
 			defer closeUDP()
 		}
-		stop, err := maintainLease(ctx, clients[0], targets, lost, cfg.relayUDP, clients[1:]...)
+		if cfg.aliasDNS != "" {
+			closeDNS, err := c.serveAliasDNS(cfg.aliasDNS, lost)
+			if err != nil {
+				return err
+			}
+			defer closeDNS()
+			refresh, cancel := context.WithCancel(ctx)
+			defer cancel()
+			go c.refreshAliases(refresh)
+		}
+		stop, err := maintainPublishedLease(ctx, clients[0], targets, lost, cfg.relayUDP, c.publishAliases, clients[1:]...)
 		if err != nil {
 			return err
 		}

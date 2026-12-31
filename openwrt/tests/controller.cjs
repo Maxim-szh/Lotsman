@@ -2,15 +2,19 @@ const fs = require('node:fs'), assert = require('node:assert/strict');
 const src=fs.readFileSync('htdocs/luci-static/resources/view/lotsmanctl.js','utf8');
 const acl=JSON.parse(fs.readFileSync('root/usr/share/rpcd/acl.d/luci-app-lotsmanctl.json'))['luci-app-lotsmanctl'];
 assert.deepEqual(acl.read.ubus['luci.lotsmanctl'],['status','preview']);
-assert.deepEqual(acl.write.ubus['luci.lotsmanctl'],['apply','diagnose','recheck']);
+assert.deepEqual(acl.write.ubus['luci.lotsmanctl'],['apply','diagnose','recheck','services','reserve','unreserve']);
 let nodes=[],methods=[],refresh,down=false;
 const E=(tag,attrs,children)=>{
  const el={tag,attrs,children,textContent:'',appendChild(node){children.push(node)}};
  nodes.push(el);return el;
 };
-const rpc={declare:({method})=>async(...args)=>{
+const rpc={declare:({method,object})=>async(...args)=>{
+ if(object==='luci.lotsman')return {dns:1,mode:0,queue:[0,0,0,1],rules:24};
+ if(object==='luci.lotsmanfeed')return {state:method==='test_feed'?'checking':'checked'};
  methods.push(method);
  if(down)throw Error('offline');
+ if(method==='services'||method==='reserve')return {services:{'www.example.org':0}};
+ if(method==='unreserve')return {services:{}};
  if(method==='status')return {version:'test',exit_count:6,udp_unanswered:4,udp_errors:2,udp_drops:1,transport:'VPN',settings:{profile:'balanced',mode:'auto'},counts:{Direct:1,Backup:2}};
  if(method==='preview'||method==='apply')return {settings:{mode:args[0],profile:args[1]},saved:method==='apply',timeout_ms:2000};
  return {last:{Seen:0},policy:'auto',cleared:method==='recheck'};
@@ -20,8 +24,13 @@ const view=new Function('view','rpc','poll','E',src)({extend:x=>x},rpc,{add:f=>r
  await view.render();
  assert(nodes.some(n=>n.children==='Выход 6'));
  assert(nodes.some(n=>n.textContent==='4 / 2 / 1'));
+ assert(nodes.some(n=>n.textContent==='Автопроверка на паузе'));
+ assert(nodes.some(n=>n.textContent==='Проверка пройдена'));
  const buttons=nodes.filter(n=>n.tag==='button');
- assert.equal(buttons.length,4);
+ await buttons[0].attrs.click();
+ assert(buttons[1].disabled);
+ buttons.splice(0,2);
+ assert.equal(buttons.length,6);
  const click=i=>buttons[i].attrs.click();
  await click(0);
  assert.deepEqual(methods,['status','preview']);
@@ -29,6 +38,8 @@ const view=new Function('view','rpc','poll','E',src)({extend:x=>x},rpc,{add:f=>r
  nodes.find(n=>n.tag==='input').value='example.com';
  await click(2);await click(3);
  assert.deepEqual(methods,['status','preview','apply','status','diagnose','recheck']);
+ await click(4);nodes.filter(n=>n.tag==='input')[1].value='www.example.org';await click(5);await nodes.find(n=>n.children==='Убрать').attrs.click();
+ assert.deepEqual(methods.slice(-3),['services','reserve','unreserve']);
  down=true;await refresh();
  assert(nodes.some(n=>n.textContent==='Нет связи с контроллером'));
  down=false;await refresh();

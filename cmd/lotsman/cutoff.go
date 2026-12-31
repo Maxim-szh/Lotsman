@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"slices"
 	"syscall"
@@ -67,7 +68,28 @@ func completeMatch(part, full fragment) bool {
 	return part.length == -1 || part.length == full.received
 }
 
-func rootSample(ctx context.Context, h string, dial gate.Dial, full bool) (fragment, bool) {
+// Apply the shorter idle budget only to anonymous direct probes after a
+// substantial decoded body. TLS, slow starts and full backup reads keep
+// their original deadlines. Progress renews the idle budget.
+type progressBody struct {
+	io.ReadCloser
+	conn net.Conn
+	read int
+	idle time.Duration
+}
+
+func (p *progressBody) Read(b []byte) (int, error) {
+	if p.read >= 12000 {
+		if err := p.conn.SetReadDeadline(time.Now().Add(p.idle)); err != nil {
+			return 0, net.ErrClosed
+		}
+	}
+	n, err := p.ReadCloser.Read(b)
+	p.read += n
+	return n, err
+}
+
+func (c *controller) rootSample(ctx context.Context, h string, dial gate.Dial, full bool) (fragment, bool) {
 	ctx, cancel := context.WithTimeout(ctx, 2400*time.Millisecond)
 	defer cancel()
 	tr := &http.Transport{DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 32768,
@@ -82,11 +104,21 @@ func rootSample(ctx context.Context, h string, dial gate.Dial, full bool) (fragm
 	if err != nil {
 		return fragment{}, false
 	}
+	var conn net.Conn
+	if !full && c.releaseStalled && c.current().Profile == "fast" {
+		req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { conn = info.Conn }}))
+	}
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
 		return fragment{}, false
 	}
 	defer resp.Body.Close()
+	if conn != nil {
+		idle := max(550*time.Millisecond, 2*c.stats.fastBase())
+		if idle < 1500*time.Millisecond {
+			resp.Body = &progressBody{ReadCloser: resp.Body, conn: conn, idle: idle}
+		}
+	}
 	return sampleBody(resp, full)
 }
 
@@ -100,15 +132,22 @@ func (c *controller) confirmIdle(ctx context.Context, h string, pin netip.Addr, 
 	default:
 		return false
 	}
-	f, ok := rootSample(ctx, h, c.direct(pin), false)
+	f, ok := c.rootSample(ctx, h, c.direct(pin), false)
+	// Encrypted browser bytes may differ from an identity-encoded GET.
+	// A mismatch requires two independently matching truncated public GETs.
+	consistent := ok && wireMatch(old.LastKB, f)
+	if ok && !consistent && ctx.Err() == nil {
+		second, valid := c.rootSample(ctx, h, c.direct(pin), false)
+		consistent = valid && sameCut(f, second)
+	}
 	matched := false
 	c.stats.update(h, func(e *evidence, n *counts) {
 		if e.Cuts != 1 || e.LastBackup || e.CutTime != old.CutTime || !recentCut(e.CutTime) {
 			return
 		}
 		// TLS framing and response headers contribute to the observed wire size.
-		delta := e.LastKB*1024 - f.received
-		if !ok || ctx.Err() != nil || delta < -1024 || delta > 8192 {
+
+		if !consistent || ctx.Err() != nil || e.LastKB != old.LastKB {
 			n.BodyUnconfirmed++
 			return
 		}
@@ -140,9 +179,18 @@ func (c *controller) verifyCut(ctx context.Context, h string, ips []netip.Addr, 
 		f  fragment
 		ok bool
 	}
+	// A live interruption and an independent reproduction are required above.
+	// Overlap the anonymous backup GET with the address sweep, never the client.
+	var backup chan vote
+	if c.releaseStalled && c.current().Profile == "fast" {
+		child, cancel := context.WithCancel(ctx)
+		defer cancel()
+		backup = make(chan vote, 1)
+		go func() { f, ok := c.rootSample(child, h, alt, true); backup <- vote{f, ok} }()
+	}
 	ch := make(chan vote, len(ips))
 	for _, ip := range ips {
-		go func() { f, ok := rootSample(ctx, h, c.direct(ip), false); ch <- vote{f, ok} }()
+		go func() { f, ok := c.rootSample(ctx, h, c.direct(ip), false); ch <- vote{f, ok} }()
 	}
 	var first fragment
 	valid := true
@@ -153,12 +201,7 @@ func (c *controller) verifyCut(ctx context.Context, h string, ips []netip.Addr, 
 			first = v.f
 		}
 		largest = max(largest, v.f.received)
-		// For a chunked document compare the decoded prefix, not chunk boundaries.
-		tolerance := int64(1024)
-		if first.length == -1 {
-			tolerance = 4096
-		}
-		if !v.ok || v.f.prefix != first.prefix || v.f.length != first.length || v.f.received-first.received > tolerance || first.received-v.f.received > tolerance {
+		if !v.ok || !sameCut(first, v.f) {
 			valid = false
 		}
 	}
@@ -169,7 +212,14 @@ func (c *controller) verifyCut(ctx context.Context, h string, ips []netip.Addr, 
 		return false
 	}
 	first.received = largest
-	complete, ok := rootSample(ctx, h, alt, true)
+	var complete fragment
+	var ok bool
+	if backup != nil {
+		v := <-backup
+		complete, ok = v.f, v.ok
+	} else {
+		complete, ok = c.rootSample(ctx, h, alt, true)
+	}
 	verified := ctx.Err() == nil && ok && completeMatch(first, complete)
 	c.stats.Lock()
 	if verified {
@@ -181,3 +231,15 @@ func (c *controller) verifyCut(ctx context.Context, h string, ips []netip.Addr, 
 	return verified
 }
 func recentCut(t int64) bool { age := time.Now().Unix() - t; return age >= 0 && age <= 120 }
+
+func wireMatch(kb int64, f fragment) bool {
+	delta := kb*1024 - f.received
+	return delta >= -1024 && delta <= 8192
+}
+func sameCut(a, b fragment) bool {
+	tolerance := int64(1024)
+	if a.length == -1 {
+		tolerance = 4096
+	}
+	return a.prefix == b.prefix && a.length == b.length && a.received-b.received <= tolerance && b.received-a.received <= tolerance
+}

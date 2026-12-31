@@ -60,11 +60,13 @@ type packetLink interface {
 type pinnedUDP struct {
 	packetLink
 	endpoint, primary string
+	origin            netip.Addr
 }
 
 func (p pinnedUDP) valid(c *controller, dst netip.Addr) bool {
 	endpoint, ok := c.udpEndpoint(dst, p.primary)
-	return ok && endpoint == p.endpoint
+	_, origin := c.mapping(dst)
+	return ok && origin == p.origin && endpoint == p.endpoint
 }
 
 type udpOpen func(context.Context, netip.Addr) (packetLink, error)
@@ -97,7 +99,7 @@ func (c *controller) serveUDP(ctx context.Context, ln *net.UDPConn, clients []ne
 				continue
 			}
 			dst := originalUDP(oob[:m])
-			if _, ok := c.dedicated[dst.Addr()]; !ok || !dst.IsValid() {
+			if owner, _ := c.mapping(dst.Addr()); owner == "" || !dst.IsValid() {
 				continue
 			}
 			select {
@@ -128,6 +130,7 @@ func (c *controller) serveUDP(ctx context.Context, ln *net.UDPConn, clients []ne
 					var err error
 					response, err = transparentUDP(ctx, k.dest.String(), false)
 					if err != nil {
+						c.udpBindErr.Add(1)
 						c.udpErrors.Add(1)
 						continue
 					}
@@ -154,15 +157,24 @@ func (c *controller) serveUDP(ctx context.Context, ln *net.UDPConn, clients []ne
 	}
 }
 
-func (c *controller) udpSession(ctx context.Context, k udpTuple, q <-chan []byte, response *net.UDPConn, open udpOpen) error {
+func (c *controller) udpSession(ctx context.Context, k udpTuple, q <-chan []byte, response interface {
+	WriteToUDPAddrPort([]byte, netip.AddrPort) (int, error)
+}, open udpOpen) error {
 	dst := k.dest.Addr()
 	link, err := open(ctx, dst)
 	if err != nil {
+		if ctx.Err() == nil {
+			c.udpOpenErr.Add(1)
+		}
 		return err
 	}
 
 	c.udpSessions.Add(1)
-	readErr := make(chan error, 1)
+	type failure struct {
+		err    error
+		client bool
+	}
+	readErr := make(chan failure, 1)
 	activity := make(chan struct{}, 1)
 	done := make(chan struct{})
 	defer func() { link.Close(); <-done }()
@@ -172,11 +184,11 @@ func (c *controller) udpSession(ctx context.Context, k udpTuple, q <-chan []byte
 		for {
 			b, e := link.Receive(buf)
 			if e != nil {
-				readErr <- e
+				readErr <- failure{e, false}
 				return
 			}
 			if _, e = response.WriteToUDPAddrPort(b, k.client); e != nil {
-				readErr <- e
+				readErr <- failure{e, true}
 				return
 			}
 			c.udpReceived.Add(1)
@@ -188,6 +200,7 @@ func (c *controller) udpSession(ctx context.Context, k udpTuple, q <-chan []byte
 	}()
 	// Retransmitted Initial packets must not extend an unanswered session.
 	answered := false
+	lastTraffic := time.Now()
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	refresh := time.NewTicker(15 * time.Second)
@@ -199,13 +212,45 @@ func (c *controller) udpSession(ctx context.Context, k udpTuple, q <-chan []byte
 		case <-ctx.Done():
 			return nil
 		case <-timer.C:
+			// A reply already queued when the timer fires takes precedence.
+			select {
+			case <-activity:
+				answered = true
+				timer.Reset(45 * time.Second)
+				continue
+			default:
+			}
 			if !answered && ctx.Err() == nil {
 				c.udpUnanswered.Add(1)
 			}
 			return nil
 		case e := <-readErr:
-			return e
+			if ctx.Err() == nil {
+				if errors.Is(e.err, netpath.ErrControlEOF) {
+					c.udpControlEOF.Add(1)
+					if answered && time.Since(lastTraffic) >= 10*time.Second && len(q) == 0 && len(activity) == 0 {
+						c.udpIdleEOF.Add(1)
+						return nil
+					}
+				}
+				if answered {
+					c.udpPostReply.Add(1)
+				}
+				if errors.Is(e.err, syscall.ECONNREFUSED) {
+					c.udpRefused.Add(1)
+				}
+				if netpath.InvalidDatagram(e.err) {
+					c.udpMalformed.Add(1)
+				}
+				if e.client {
+					c.udpClientErr.Add(1)
+				} else {
+					c.udpReceiveErr.Add(1)
+				}
+			}
+			return e.err
 		case <-activity:
+			lastTraffic = time.Now()
 			answered = true
 			timer.Reset(45 * time.Second)
 		case <-policy.C:
@@ -217,13 +262,21 @@ func (c *controller) udpSession(ctx context.Context, k udpTuple, q <-chan []byte
 				return nil
 			}
 		case <-refresh.C:
-			if !slices.Contains(c.resolve(ctx, c.dedicated[dst]), dst) {
+			owner, real := c.mapping(dst)
+			if !slices.Contains(c.resolve(ctx, owner), real) {
+				if ctx.Err() == nil {
+					c.udpRefreshErr.Add(1)
+				}
 				return errors.New("UDP destination changed")
 			}
 		case b := <-q:
 			if e := link.Send(b); e != nil {
+				if ctx.Err() == nil {
+					c.udpSendErr.Add(1)
+				}
 				return e
 			}
+			lastTraffic = time.Now()
 			c.udpSent.Add(1)
 			if answered {
 				timer.Reset(45 * time.Second)
@@ -252,11 +305,12 @@ func (c *controller) startUDP(ctx context.Context, cfg config, lost func()) (fun
 			if !ok {
 				return nil, errors.New("UDP route no longer confirmed")
 			}
-			l, err := netpath.AlternateUDP(ctx, endpoint, cfg.device, ip)
+			_, origin := c.mapping(ip)
+			l, err := netpath.AlternateUDP(ctx, endpoint, cfg.device, origin)
 			if err != nil {
 				return nil, err
 			}
-			p := pinnedUDP{l, endpoint, cfg.socks}
+			p := pinnedUDP{l, endpoint, cfg.socks, origin}
 			if !p.valid(c, ip) {
 				l.Close()
 				return nil, errors.New("UDP exit changed during setup")

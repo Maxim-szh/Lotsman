@@ -13,7 +13,7 @@ import (
 // Controllers without maintenance (e.g. isolated library users) retain the
 // original five-minute decision. Neither client disconnect nor a slow disk
 // stalls other domains. Only confirmed evidence can survive a restart.
-const retention = 7 * 24 * time.Hour
+const retention = 30 * 24 * time.Hour
 
 type verification struct {
 	host, key, scope string
@@ -51,9 +51,18 @@ func (c *controller) verifyRoute(ctx context.Context, v verification) {
 	if !current() || !v.owner.BackupActive() || ctx.Err() != nil {
 		return
 	}
-	c.stats.update(v.host, func(e *evidence, n *counts) { n.Promoted++; e.Confirmed = v.scope; e.Expires = until.Unix() })
-	if len(c.extra) > 0 && c.dedicated[v.pin] == v.host && v.selected != nil {
-		c.quicBindings[v.pin] = quicBinding{v.owner, v.selected}
+	c.stats.update(v.host, func(e *evidence, n *counts) {
+		if c.serviceFile != "" {
+			e.Service = v.host
+		}
+		n.Promoted++
+		e.Healthy = ""
+		e.HealthyUntil = 0
+		e.Confirmed = v.scope
+		e.Expires = until.Unix()
+	})
+	if dst := c.bindVerifiedLocked(v.host, v.pin); len(c.extra) > 0 && dst.IsValid() && v.selected != nil {
+		c.quicBindings[dst] = quicBinding{v.owner, v.selected}
 	}
 	c.flushSoon()
 	if c.assets && rootPeer(v.host) != "" {
@@ -78,10 +87,14 @@ func (c *controller) background(ctx context.Context) func() {
 				case <-ctx.Done():
 					return
 				case v := <-c.checks:
+					wait := 750 * time.Millisecond
+					if c.releaseStalled && c.current().Profile == "fast" && c.stats.get(v.host).Reason == "body_cutoff" {
+						wait = 250 * time.Millisecond
+					}
 					select {
 					case <-ctx.Done():
 						return
-					case <-time.After(750 * time.Millisecond):
+					case <-time.After(wait):
 					}
 					c.verifyRoute(ctx, v)
 				}
@@ -98,7 +111,10 @@ func (c *controller) background(ctx context.Context) func() {
 func (c *controller) forgetLocked(h string) {
 	c.stats.Lock()
 	id := keyOf(h)
-	if e, ok := c.stats.entries[id]; ok && e.Confirmed != "" {
+	if e, ok := c.stats.entries[id]; ok && (e.Confirmed != "" || e.Healthy != "") {
+		e.Healthy = ""
+		e.HealthyUntil = 0
+		e.Service = ""
 		e.Confirmed = ""
 		e.Expires = 0
 		c.stats.entries[id] = e

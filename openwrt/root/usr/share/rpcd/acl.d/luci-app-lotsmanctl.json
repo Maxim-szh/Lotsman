@@ -2,6 +2,6 @@
  "luci-app-lotsmanctl": {
    "description": "View Lotsman controller counters and preview profiles",
    "read": {"ubus":{"luci.lotsmanctl":["status","preview"]}},
-   "write": {"ubus":{"luci.lotsmanctl":["apply","diagnose","recheck"]}}
+   "write": {"ubus":{"luci.lotsmanctl":["apply","diagnose","recheck","services","reserve","unreserve"]}}
  }
 }

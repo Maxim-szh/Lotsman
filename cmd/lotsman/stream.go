@@ -116,13 +116,25 @@ func (c *controller) openPinned(ctx context.Context, h string, pin netip.Addr, i
 
 func (c *controller) stream(client net.Conn, dst netip.AddrPort) {
 	defer client.Close()
-	if dst.Port() != 443 || !netpath.Public(dst.Addr()) {
+	_, origin := c.mapping(dst.Addr())
+	alias := origin != dst.Addr()
+	if dst.Port() != 443 || (!alias && !netpath.Public(dst.Addr())) {
 		return
 	}
 	name, reader := hello(client)
 	c.noteDestination(name, dst.Addr())
 	ctx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
 	defer cancel()
+	if alias {
+		if !c.aliasValid(name, dst.Addr()) {
+			return
+		}
+		real := origin
+		if !slices.Contains(c.resolve(ctx, name), real) || !c.aliasValid(name, dst.Addr()) {
+			return
+		}
+		dst = netip.AddrPortFrom(real, 443)
+	}
 	inspect := !c.excluded(name) && !c.protectedIP(dst.Addr())
 	open := c.bypassDial(c.direct(dst.Addr()), name == "", inspect)
 	if inspect {
@@ -136,6 +148,9 @@ func (c *controller) stream(client net.Conn, dst netip.AddrPort) {
 				}
 				open = func(ctx context.Context) (net.Conn, error) { return c.openPinned(ctx, name, ip, ips, r) }
 				ctx = context.WithValue(ctx, foregroundKey{}, true)
+				if c.current().Profile == "fast" {
+					ctx = context.WithValue(ctx, pendingKey{}, &pendingTCP{pin: ip})
+				}
 				break
 			}
 		}

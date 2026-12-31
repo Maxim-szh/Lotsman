@@ -17,44 +17,61 @@ import (
 	"example.org/lotsman/internal/direct"
 	"example.org/lotsman/internal/netpath"
 	"example.org/lotsman/internal/relay"
+	"example.org/lotsman/internal/resolver"
+	"github.com/miekg/dns"
 )
 
 type lookupFunc func(context.Context, string, string) ([]netip.Addr, error)
 type checkFunc func(context.Context, string, gate.Dial) (bool, gate.Failure)
+type phaseKey struct{}
 type controller struct {
-	exitHint                                               atomic.Uint32
-	quicHints, quicHintErrors                              atomic.Uint64
-	detect                                                 bool
-	applyMu                                                sync.Mutex
-	udpUnanswered                                          atomic.Uint64
-	udpSessions, udpSent, udpReceived, udpDrops, udpErrors atomic.Uint64
-	quicBindings                                           map[netip.Addr]quicBinding
-	quicFresh                                              map[netip.Addr]time.Time
-	quicConflict                                           map[netip.Addr]bool
-	extra                                                  []string
-	dnsMu                                                  sync.Mutex
-	flights                                                map[string]*dnsFlight
-	sharedDNS                                              atomic.Uint64
-	bypass                                                 atomic.Pointer[direct.List]
-	bypassError                                            atomic.Bool
-	cutSlot                                                chan struct{}
-	dedicated                                              map[netip.Addr]string
-	cdn                                                    map[string]bool
-	cut                                                    bool
-	pair, assets                                           bool
-	jobs                                                   chan related
-	discovered                                             atomic.Uint64
-	checkedRelated                                         atomic.Uint64
-	connectOnly                                            map[string]bool
-	checks                                                 chan verification
-	flush                                                  chan struct{}
-	routeScope                                             string
-	persistHistory                                         bool
-	policyFile                                             string
-	stats                                                  history
-	monitor                                                bool
-	transport                                              string
-	settings                                               atomic.Pointer[options]
+	dnsUS, tcpUS, tlsUS                                                            atomic.Int64
+	quality                                                                        resolver.Quality
+	udpControlEOF, udpIdleEOF                                                      atomic.Uint64
+	udpRefused, udpMalformed, udpPostReply                                         atomic.Uint64
+	udpBindErr, udpOpenErr, udpReceiveErr, udpClientErr, udpRefreshErr, udpSendErr atomic.Uint64
+	aliasAllocated, aliasRebound, aliasFull, aliasWithdrawn                        atomic.Uint64
+	dynamicAliases                                                                 bool
+	parentOverrides                                                                sync.Map
+	ordinaryDNS                                                                    dns.Handler
+	releaseStalled                                                                 bool
+	serviceFile                                                                    string
+	manual                                                                         map[string]bool
+	exitHint                                                                       atomic.Uint32
+	quicHints, quicHintErrors                                                      atomic.Uint64
+	detect                                                                         bool
+	applyMu                                                                        sync.Mutex
+	udpUnanswered                                                                  atomic.Uint64
+	udpSessions, udpSent, udpReceived, udpDrops, udpErrors                         atomic.Uint64
+	quicBindings                                                                   map[netip.Addr]quicBinding
+	quicFresh                                                                      map[netip.Addr]time.Time
+	quicConflict                                                                   map[netip.Addr]bool
+	extra                                                                          []string
+	dnsMu                                                                          sync.Mutex
+	flights                                                                        map[string]*dnsFlight
+	sharedDNS                                                                      atomic.Uint64
+	bypass                                                                         atomic.Pointer[direct.List]
+	bypassError                                                                    atomic.Bool
+	cutSlot                                                                        chan struct{}
+	aliasReady                                                                     atomic.Pointer[aliasLease]
+	quicOrigin                                                                     map[netip.Addr]netip.Addr
+	dedicated                                                                      map[netip.Addr]string
+	cdn                                                                            map[string]bool
+	cut                                                                            bool
+	pair, assets                                                                   bool
+	jobs                                                                           chan related
+	discovered                                                                     atomic.Uint64
+	checkedRelated                                                                 atomic.Uint64
+	connectOnly                                                                    map[string]bool
+	checks                                                                         chan verification
+	flush                                                                          chan struct{}
+	routeScope                                                                     string
+	persistHistory                                                                 bool
+	policyFile                                                                     string
+	stats                                                                          history
+	monitor                                                                        bool
+	transport                                                                      string
+	settings                                                                       atomic.Pointer[options]
 
 	controls          [2]string
 	exclude           []string
@@ -68,7 +85,7 @@ type controller struct {
 
 func (c *controller) excluded(h string) bool {
 	b := c.bypass.Load()
-	if c.bypassError.Load() || direct.Protected(h) || (b != nil && b.Matches(h)) || (c.connectOnly != nil && !c.connectOnly[h]) || c.current().Mode == "direct" || !netpath.Hostname(h) || slices.Contains(c.controls[:], h) {
+	if c.bypassError.Load() || direct.Protected(h) || (b != nil && b.Matches(h) && !c.allowedParent(h, *b)) || (c.connectOnly != nil && !c.connectOnly[h]) || c.current().Mode == "direct" || !netpath.Hostname(h) || slices.Contains(c.controls[:], h) {
 		return true
 	}
 	for _, suffix := range c.exclude {
@@ -89,7 +106,7 @@ func (c *controller) lookupPublic(ctx context.Context, h string) []netip.Addr {
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	ips, err := c.lookup(ctx, "ip4", h+".")
-	if err != nil || len(ips) > 8 {
+	if err != nil || len(ips) > 64 {
 		return nil
 	}
 	ips = slices.Clone(ips)
@@ -100,7 +117,11 @@ func (c *controller) lookupPublic(ctx context.Context, h string) []netip.Addr {
 		}
 	}
 	slices.SortFunc(ips, netip.Addr.Compare)
-	return slices.Compact(ips)
+	ips = slices.Compact(ips)
+	if len(ips) > 8 {
+		return nil
+	}
+	return ips
 }
 
 // TLS probes carry no client data and never issue an application request.
@@ -130,7 +151,10 @@ func checkTLS(ctx context.Context, h string, d gate.Dial) (bool, gate.Failure) {
 func handshake(parent context.Context, h string, d gate.Dial, budget time.Duration) (bool, gate.Failure) {
 	ctx, cancel := context.WithTimeout(parent, budget)
 	defer cancel()
+	phases, _ := parent.Value(phaseKey{}).(*controller)
+	dialAt := time.Now()
 	conn, err := d(ctx)
+	tcpTime := time.Since(dialAt)
 	if err != nil {
 		var ne net.Error
 		if ctx.Err() == nil && errors.As(err, &ne) && ne.Timeout() {
@@ -145,6 +169,10 @@ func handshake(parent context.Context, h string, d gate.Dial, budget time.Durati
 	// A long TCP dial must not starve the handshake of its own budget.
 	started := time.Now()
 	err = tls.Client(conn, &tls.Config{ServerName: h, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}).HandshakeContext(ctx)
+	if err == nil && phases != nil {
+		phases.tcpUS.Store(max(1, tcpTime.Microseconds()))
+		phases.tlsUS.Store(max(1, time.Since(started).Microseconds()))
+	}
 	if errors.Is(err, syscall.ECONNRESET) {
 		return false, gate.EarlyReset
 	}
@@ -223,7 +251,19 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 	var winner atomic.Pointer[netip.Addr]
 	winner.Store(&pin)
 	var successful atomic.Bool
+	scope := keyOf(c.routeScope + "|" + key)
 	direct := func(ctx context.Context) gate.Failure {
+		if ctx.Value(foregroundKey{}) != nil {
+			prev := c.stats.get(h)
+			if prev.Healthy == scope && prev.HealthyUntil > time.Now().Unix() && prev.HealthyUntil <= time.Now().Add(retention).Unix() && prev.Cuts == 0 && prev.Confirmed == "" {
+				winner.Store(&pin)
+				successful.Store(false)
+				return gate.Inconclusive
+			}
+		}
+		if p := pending(ctx); p != nil && p.pin == pin && c.stats.get(h).Cuts == 0 {
+			p.start(ctx, c.direct(pin))
+		}
 		budget, _ := c.probeTiming(ctx.Value(foregroundKey{}) != nil)
 		addr, f := c.compare(context.WithValue(ctx, budgetKey{}, budget), h, ips)
 		if addr.IsValid() && c.verifyCut(ctx, h, ips, alt) {
@@ -264,13 +304,16 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 		}
 		return ok
 	}
-	scope := keyOf(c.routeScope + "|" + key)
 	var restore time.Time
 	saved := c.stats.get(h)
-	if len(c.extra) == 0 && saved.Confirmed == scope && saved.Expires > time.Now().Unix() && saved.Expires <= time.Now().Add(retention).Unix() {
+	if c.manual[h] {
+		restore = time.Now().Add(retention)
+	} else if saved.Confirmed == scope && saved.Expires > time.Now().Unix() && saved.Expires <= time.Now().Add(retention).Unix() {
 		restore = time.Unix(saved.Expires, 0)
 	}
-	r, err := relay.New(relay.Target{Name: h, RestoreUntil: restore,
+	var validated atomic.Bool
+	var restoredOwner *relay.Relay
+	r, err := relay.New(relay.Target{Name: h, RestoreUntil: restore, VerifiedDirect: successful.Load,
 		Suspect: func(ctx context.Context) {
 			if c.pair && ctx.Value(relatedKey{}) == nil {
 				c.enqueuePeer(h)
@@ -298,13 +341,33 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 		Result: func(f gate.Failure, b bool, d time.Duration) {
 			c.stats.result(h, f, b, d)
 			if successful.Load() {
-				c.stats.update(h, func(e *evidence, n *counts) { e.Reason = "tls_ok"; e.Score = max(0, e.Score-15) })
+				c.stats.update(h, func(e *evidence, n *counts) {
+					if *winner.Load() == pin && e.Cuts == 0 && e.Confirmed == "" {
+						e.Healthy = scope
+						e.HealthyUntil = time.Now().Add(retention).Unix()
+					}
+					e.Reason = "tls_ok"
+					e.Score = max(0, e.Score-15)
+				})
 			}
 		},
-		Direct: c.observe(h, false, c.choose(ips, &winner)),
+		Direct: c.observePinned(h, false, c.choose(h, ips, &winner), pin),
 		Alternate: func(ctx context.Context) (net.Conn, error) {
 			if !same(ctx) {
 				return nil, gate.ErrKeep
+			}
+			if !restore.IsZero() && !validated.Load() {
+				if !probe(ctx) || !same(ctx) {
+					return nil, gate.ErrKeep
+				}
+				validated.Store(true)
+				c.mu.Lock()
+				if owner := c.cache[key]; owner != nil && owner == restoredOwner && owner.BackupActive() && (c.stats.get(h).Confirmed == scope || c.manual[h]) {
+					if dst := c.bindVerifiedLocked(h, pin); dst.IsValid() && !c.quicConflict[dst] && (len(c.extra) > 0 || c.quicOrigin[dst].IsValid()) {
+						c.quicBindings[dst] = quicBinding{owner, selected}
+					}
+				}
+				c.mu.Unlock()
 			}
 			return c.observe(h, true, alt)(ctx)
 		},
@@ -348,6 +411,7 @@ func (c *controller) target(h string, ips []netip.Addr, pin netip.Addr) (*relay.
 		c.cache = make(map[string]*relay.Relay)
 	}
 	c.queue = append(c.queue, key)
+	restoredOwner = r
 	c.cache[key] = r
 	return r, nil
 }

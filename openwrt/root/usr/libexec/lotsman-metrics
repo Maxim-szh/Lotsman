@@ -1,0 +1,18 @@
+#!/bin/sh
+# Local textfile collector. No network calls, configuration or request logs.
+set -eu
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+sample() {
+ local name data
+ name=$1
+ shift
+ if data=$(/usr/bin/lotsman "$@" 2>/dev/null) &&
+    printf '%s\n' "$data" | awk 'NF!=2 || $1 !~ /^lotsman_[a-z0-9_]+$/ || $2 !~ /^[0-9]+$/ || seen[$1]++ {exit 1}'; then
+  printf 'lotsman_%s_metrics_up 1\n%s\n' "$name" "$data"
+ else
+  printf 'lotsman_%s_metrics_up 0\n' "$name"
+ fi
+}
+sample controller -admin /var/run/lotsman/control.sock -ctl metrics
+sample feed feed metrics

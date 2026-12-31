@@ -25,11 +25,17 @@ start_lotsman_dns() {
 }
 
 start_service() {
- local dns_enabled socks_extra direct_file enabled listen a b vpn socks direct except history client lease
+ local embedded_dns services dns_enabled socks_extra direct_file enabled listen a b vpn socks direct except history client lease
  local quic_detect quic_relay site_pair discover_assets verify_cuts cdn_hosts quic_dedicated tproxy_only connect_only
+ local combined alias_port overrides feed_watch local_dns quality_host
  config_load lotsmanctl
+ config_get_bool local_dns main local_dns 0
+ config_get_bool combined main combined_dns 0
+ config_get_bool feed_watch main feed_watch 0
  config_get_bool dns_enabled dns enabled 0
+ [ "$local_dns" = 0 ] || [ "$combined$dns_enabled" = 00 ] || return 1
  if [ "$dns_enabled" = 1 ]; then
+  [ "$combined" = 0 ] || return 1
   start_lotsman_dns || return 1
  fi
  config_get_bool enabled main enabled 0
@@ -43,6 +49,8 @@ start_service() {
  config_get direct_file main direct_file
  config_get direct main direct_interface
  config_get except main direct_only
+ config_get_bool embedded_dns main embedded_dns 0
+ config_get_bool services main services 0
  config_get_bool history main history 0
  config_get client main client
  config_get_bool lease main nft_lease 0
@@ -55,10 +63,35 @@ start_service() {
  config_get quic_dedicated main quic_dedicated
  config_get tproxy_only main tproxy_only
  config_get connect_only main connect_only
+ if [ "$combined" = 1 ]; then
+  config_get alias_port dns port 15353
+  config_get_bool overrides main parent_overrides 0
+  [ "$embedded_dns$lease$quic_relay$services$quic_detect" = 11110 ] || return 1
+  [ -n "$client" ] && [ -z "$quic_dedicated" ] && [ -n "$direct_file" ] || return 1
+  case "$alias_port" in ''|*[!0-9]*|0*|??????*) return 1 ;; esac
+  [ "$alias_port" -ge 1024 ] && [ "$alias_port" -le 65535 ] || return 1
+ fi
+ if [ "$local_dns" = 1 ]; then
+  config_get alias_port dns port 15353
+  [ "$embedded_dns$lease$quic_relay" = 100 ] && [ -z "$client" ] || return 1
+  case "$alias_port" in ''|*[!0-9]*|0*|??????*) return 1 ;; esac
+  [ "$alias_port" -ge 1024 ] && [ "$alias_port" -le 65535 ] || return 1
+ fi
  umask 077
  mkdir -p /etc/lotsmanctl /var/run/lotsman || return 1
  procd_open_instance
  procd_set_param command /usr/bin/lotsman -listen "$listen" -control-a "$a" -control-b "$b" -vpn-interface "$vpn" -socks "$socks" -direct-interface "$direct" -direct-only "$except" -admin /var/run/lotsman/control.sock -policy /etc/lotsmanctl/profile.json
+ [ "$local_dns" = 1 ] && procd_append_param command -local-dns "127.0.0.1:$alias_port"
+ if [ "$local_dns$combined" != 00 ];then
+  config_get quality_host dns quality_host
+  [ -z "$quality_host" ] || procd_append_param command -quality-host "$quality_host"
+ fi
+ [ "$embedded_dns" = 1 ] && procd_append_param command -embedded-dns /etc/lotsmanctl/dns
+ [ "$services" = 1 ] && procd_append_param command -services /etc/lotsmanctl/services.json
+ if [ "$combined" = 1 ]; then
+  procd_append_param command -combined-dns -quic-alias-dns "127.0.0.1:$alias_port" -alias-plan /etc/lotsmanctl/aliases.json
+  [ "$overrides" = 1 ] && procd_append_param command -parent-overrides /etc/lotsmanctl/overrides
+ fi
  [ "$history" = 1 ] && procd_append_param command -history /etc/lotsmanctl/history.json
  [ -n "$client" ] && procd_append_param command -tproxy-client "$client"
  [ "$lease" = 1 ] && procd_append_param command -nft-lease
@@ -76,4 +109,10 @@ start_service() {
  procd_set_param respawn 3600 10 3
  procd_set_param stderr 1
  procd_close_instance
+ if [ "$feed_watch" = 1 ]; then
+  procd_open_instance profiles
+  procd_set_param command /usr/bin/lotsman feed watch
+  procd_set_param respawn 3600 30 3
+  procd_close_instance
+ fi
 }

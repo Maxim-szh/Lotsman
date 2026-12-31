@@ -20,11 +20,13 @@ import (
 
 type relatedKey struct{}
 type related struct {
-	quic   bool
-	dial   gate.Dial
-	host   string
-	pin    netip.Addr
-	source *relay.Relay
+	original netip.Addr
+	early    bool
+	quic     bool
+	dial     gate.Dial
+	host     string
+	pin      netip.Addr
+	source   *relay.Relay
 }
 
 func rootPeer(h string) string {
@@ -56,7 +58,8 @@ func (c *controller) enqueuePeer(h string) {
 
 // A live direct stream, never a DNS request alone, can trigger a cutoff check.
 // Keep the observed address pinned and revalidate it before probing.
-func (c *controller) queueCut(host string, ip netip.Addr) {
+func (c *controller) queueCut(host string, ip netip.Addr) { c.queuePinnedCut(host, ip, netip.Addr{}) }
+func (c *controller) queuePinnedCut(host string, ip, original netip.Addr) {
 	if !c.cut || !netpath.Public(ip) || c.excluded(host) {
 		return
 	}
@@ -66,7 +69,7 @@ func (c *controller) queueCut(host string, ip netip.Addr) {
 			return
 		}
 		select {
-		case c.jobs <- related{host: host, pin: ip}:
+		case c.jobs <- related{host: host, pin: ip, original: original}:
 			e.LastProbe = now
 			n.CutQueued++
 		default:
@@ -92,9 +95,15 @@ func (c *controller) relatedWorker(ctx context.Context) {
 					pin := ips[0]
 					if task.quic {
 						c.mu.Lock()
-						conflict := c.quicConflict[task.pin]
+						conflict := c.quicConflict[task.pin] || c.dedicated[task.pin] != task.host
 						c.mu.Unlock()
-						if conflict || c.dedicated[task.pin] != task.host || !slices.Contains(ips, task.pin) {
+						if conflict || !slices.Contains(ips, task.pin) {
+							cancel()
+							continue
+						}
+						pin = task.pin
+					} else if task.early {
+						if !slices.Contains(ips, task.pin) || c.protectedIP(task.pin) {
 							cancel()
 							continue
 						}
@@ -115,6 +124,10 @@ func (c *controller) relatedWorker(ctx context.Context) {
 							c.invalidate(task.host)
 						}
 						pin = task.pin
+						// Reproduce against the actual peer, but prepare the original client key.
+						if task.original.IsValid() && slices.Contains(ips, task.original) && !c.protectedIP(task.original) {
+							pin = task.original
+						}
 					}
 					r, e := c.target(task.host, ips, pin)
 					if e == nil {
@@ -196,4 +209,25 @@ func (c *controller) dependencies(parent string, r io.Reader) {
 			return
 		}
 	}
+}
+
+// A reset before the first full response is a hint, never a routing decision.
+// The worker must still revalidate DNS and run the complete comparison.
+func (c *controller) earlyReset(host string, ip netip.Addr) {
+	if !c.cut || !netpath.Public(ip) || c.protectedIP(ip) || c.excluded(host) {
+		return
+	}
+	c.stats.update(host, func(e *evidence, n *counts) {
+		now := time.Now().Unix()
+		if now-e.LastEarly < 10 {
+			return
+		}
+		select {
+		case c.jobs <- related{host: host, pin: ip, early: true}:
+			e.LastEarly = now
+			n.CutQueued++
+		default:
+			n.CutDropped++
+		}
+	})
 }

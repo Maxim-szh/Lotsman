@@ -14,6 +14,7 @@ import (
 var name = regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,62}[.]){1,4}[a-z][a-z0-9-]{0,60}[.][a-z]{2,18}$`)
 var imagePath = regexp.MustCompile(`^/[a-zA-Z0-9_,/-]{1,250}$`)
 var path = regexp.MustCompile("^/[a-zA-Z0-9_./-]{1,250}\\.(js|css|svg|jpg|jpeg|png|webp|avif|woff2|mjs)$")
+var mediaPath = regexp.MustCompile(`^/[a-zA-Z0-9_./-]{1,250}\.(mp4|webm|m3u8|mpd|ogg|mp3|m4a)$`)
 var sensitive = regexp.MustCompile("(?i)(login|account|auth|token|key=|session|signature|secret|captcha|checkout|tracking|analytics|advert|doubleclick|pixel|telemetry|sponsor|metrics|/ads/)")
 
 // Extract writes hostnames only. No path, query or fragment leaves the parser.
@@ -36,19 +37,21 @@ func Extract(r io.Reader, w io.Writer) error {
 		isImage := string(tag) == "img" || string(tag) == "video"
 		a := "src"
 		switch string(tag) {
-		case "script", "img", "source":
-		case "video":
-			a = "poster"
+		case "script", "img", "source", "video", "audio":
 		case "link":
 			a = "href"
 		default:
 			continue
 		}
-		var ref, rel, as, lazy, srcset string
+		var poster, ref, rel, as, lazy, srcset string
 		for more {
 			k, v, m := z.TagAttr()
 			more = m
 			switch string(k) {
+			case "poster":
+				if string(tag) == "video" {
+					poster = string(v)
+				}
 			case a:
 				ref = string(v)
 			case "srcset", "data-srcset":
@@ -68,10 +71,11 @@ func Extract(r io.Reader, w io.Writer) error {
 		if ref == "" || strings.HasPrefix(ref, "data:image/") {
 			ref = lazy
 		}
-		if a == "href" && rel != "stylesheet" && rel != "modulepreload" && !(rel == "preload" && (as == "script" || as == "style" || as == "font" || as == "image")) {
+		if a == "href" && rel != "stylesheet" && rel != "modulepreload" && !(rel == "preload" && (as == "script" || as == "style" || as == "font" || as == "image" || as == "video" || as == "audio")) {
 			continue
 		}
-		refs := []string{ref}
+		media := string(tag) == "video" || string(tag) == "source" || string(tag) == "audio" || (a == "href" && rel == "preload" && (as == "video" || as == "audio"))
+		refs := []string{poster, ref}
 		if srcset != "" && !strings.Contains(strings.ToLower(srcset), "data:") {
 			for _, part := range strings.SplitN(srcset, ",", 17) {
 				fields := strings.Fields(part)
@@ -92,7 +96,7 @@ func Extract(r io.Reader, w io.Writer) error {
 				continue
 			}
 			picture := isImage && imagePath.MatchString(u.EscapedPath())
-			if !picture && !path.MatchString(u.EscapedPath()) {
+			if !(media && mediaPath.MatchString(u.EscapedPath())) && !picture && !path.MatchString(u.EscapedPath()) {
 				continue
 			}
 			if !seen[u.Host] {

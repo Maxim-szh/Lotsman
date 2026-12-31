@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 case "${1:-}/${2:-}" in
- list/) echo '{"status":{},"preview":{"mode":"String","profile":"String","exit":0},"apply":{"mode":"String","profile":"String","exit":0},"diagnose":{"host":"String"},"recheck":{"host":"String"}}'; exit 0 ;;
- call/status|call/preview|call/apply|call/diagnose|call/recheck)
+ list/) echo '{"status":{},"preview":{"mode":"String","profile":"String","exit":0},"apply":{"mode":"String","profile":"String","exit":0},"diagnose":{"host":"String"},"recheck":{"host":"String"},"services":{},"reserve":{"host":"String"},"unreserve":{"host":"String"}}'; exit 0 ;;
+ call/status|call/preview|call/apply|call/diagnose|call/recheck|call/services|call/reserve|call/unreserve)
  exec /usr/bin/lotsman -admin /var/run/lotsman/control.sock -ctl "$2" ;;
  *) exit 1 ;;
 esac

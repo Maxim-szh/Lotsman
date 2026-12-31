@@ -146,3 +146,46 @@ func TestReserveCooldown(t *testing.T) {
 		t.Fatal("did not recover")
 	}
 }
+
+func TestVerifiedWindow(t *testing.T) {
+	yes := func(context.Context) bool { return true }
+	dial := func(context.Context) (net.Conn, error) { return nil, gate.ErrKeep }
+	probes := 0
+	r, err := New(Target{Name: "example.org", Allowed: func() bool { return true }, VerifiedDirect: func() bool { return true }, Direct: dial, Alternate: dial, Probes: gate.Probes{Direct: func(context.Context) gate.Failure { probes++; return gate.Inconclusive }, Controls: [2]func(context.Context) bool{yes, yes}, Alternate: yes}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if err := r.Prepare(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if probes != 1 || time.Until(r.directUntil) < 25*time.Second {
+		t.Fatal("missed fast path")
+	}
+	if _, err = r.Open(t.Context()); err == nil {
+		t.Fatal("expected dial failure")
+	}
+	if err = r.Prepare(t.Context()); err != nil || probes != 2 {
+		t.Fatal("stale direct hint")
+	}
+}
+
+func BenchmarkVerifiedDecision(b *testing.B) {
+	yes := func(context.Context) bool { return true }
+	dial := func(context.Context) (net.Conn, error) { return nil, gate.ErrKeep }
+	r, err := New(Target{Name: "example.org", Allowed: func() bool { return true }, VerifiedDirect: func() bool { return true }, Direct: dial, Alternate: dial, Probes: gate.Probes{Direct: func(context.Context) gate.Failure { return gate.Inconclusive }, Controls: [2]func(context.Context) bool{yes, yes}, Alternate: yes}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := b.Context()
+	if err = r.Prepare(ctx); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := r.Prepare(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
