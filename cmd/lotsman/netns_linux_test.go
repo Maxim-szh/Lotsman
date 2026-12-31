@@ -58,14 +58,14 @@ func TestNamespace(t *testing.T) {
 		cmd := exec.Command(command, args...)
 		cmd.Stdin = strings.NewReader(input)
 		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%s: %v %.240s", command, err, out)
+			t.Fatalf("%s: %v %.750s", command, err, out)
 		}
 	}
 	if template := os.Getenv("LOTSMAN_NFT_FIXTURE"); template != "" {
 		run(template, "nft", "-c", "-f", "-")
 	}
 	run("", "ip", "link", "set", "lo", "up")
-	for _, addr := range []string{"10.0.0.2/32", "10.0.0.3/32", "10.0.0.4/32"} {
+	for _, addr := range []string{"10.0.0.2/32", "10.0.0.3/32", "10.0.0.4/32", "198.19.255.1/32", "172.31.254.1/32"} {
 		run("", "ip", "addr", "add", addr, "dev", "lo")
 	}
 	run("", "ip", "addr", "add", ip.String()+"/32", "dev", "lo")
@@ -159,8 +159,34 @@ func TestNamespace(t *testing.T) {
 		peer.Close()
 	}
 	assertDirect()
-	if err := lease(clientAddr); err != nil {
+	// Crash a dedicated lease owner without running its deferred cleanup.
+	child := exec.CommandContext(t.Context(), "/proc/self/exe", "-test.run=^TestLeaseProcess$", "-test.timeout=10s")
+	child.Env = append(os.Environ(), "LOTSMAN_LEASE_CHILD="+parent)
+	if err := child.Start(); err != nil {
 		t.Fatal(err)
+	}
+	defer func() {
+		if child.ProcessState == nil {
+			child.Process.Kill()
+			child.Wait()
+		}
+	}()
+	active := false
+	for range 30 {
+		if exec.Command("nft", "get", "element", "ip", "lotsman", "active", "{", clientAddr.String(), "}").Run() == nil {
+			active = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !active {
+		t.Fatal("child did not acquire lease")
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Wait(); err == nil || child.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatal("missing forced stop")
 	}
 	time.Sleep(6500 * time.Millisecond)
 	assertDirect()
@@ -310,4 +336,22 @@ func testFreshTCP(t *testing.T) {
 	if _, e := io.ReadFull(peer, payload[:]); e != nil || string(payload[:]) != "ok" {
 		t.Fatal("interrupted old TCP session", e)
 	}
+}
+
+func TestLeaseProcess(t *testing.T) {
+	ns := os.Getenv("LOTSMAN_LEASE_CHILD")
+	if ns == "" {
+		t.Skip("only inside TestNamespace")
+	}
+	actual, err := os.Readlink("/proc/self/ns/net")
+	links, e := net.Interfaces()
+	if err != nil || e != nil || ns != actual || os.Getenv("LOTSMAN_PARENT_NS") == actual || len(links) != 1 || links[0].Name != "lo" {
+		t.Fatal("outside isolated test")
+	}
+	stop, err := keepLease(t.Context(), netip.MustParseAddr("10.0.0.2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	time.Sleep(8 * time.Second)
 }

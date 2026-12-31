@@ -10,6 +10,9 @@ import (
 
 // Race TCP establishment only. Never copy a byte of client data to a loser.
 func (c *controller) dialFirst(ctx context.Context, ips []netip.Addr, delay time.Duration) (net.Conn, error) {
+	return c.dialHost(ctx, "", ips, delay)
+}
+func (c *controller) dialHost(ctx context.Context, h string, ips []netip.Addr, delay time.Duration) (net.Conn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
@@ -24,6 +27,13 @@ func (c *controller) dialFirst(ctx context.Context, ips []netip.Addr, delay time
 		inflight++
 		go func() {
 			conn, err := c.direct(ip)(ctx)
+			if ctx.Err() == nil {
+				if err == nil && conn != nil {
+					c.quality.Note(h, ip, true)
+				} else if e, ok := err.(net.Error); ok && e.Timeout() {
+					c.quality.Note(h, ip, false)
+				}
+			}
 			select {
 			case out <- result{conn, err}:
 			case <-ctx.Done():
@@ -93,7 +103,11 @@ func (c *controller) resolve(ctx context.Context, h string) []netip.Addr {
 		f = &dnsFlight{done: make(chan struct{})}
 		c.flights[h] = f
 		go func() {
+			started := time.Now()
 			f.ips = c.lookupPublic(context.WithoutCancel(ctx), h)
+			if len(f.ips) > 0 {
+				c.dnsUS.Store(max(1, time.Since(started).Microseconds()))
+			}
 			c.noteDNS(h, f.ips)
 			c.dnsMu.Lock()
 			delete(c.flights, h)

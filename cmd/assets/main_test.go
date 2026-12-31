@@ -40,7 +40,7 @@ func TestPosterAndLazy(t *testing.T) {
  <video poster="https://ad.example.org/account.jpg"></video>
  <script data-src="https://js.example.org/no.js"></script>`
 	var out strings.Builder
-	if err := extract(strings.NewReader(raw), &out); err != nil || out.String() != "poster.example.org\nimg.example.org\n" {
+	if err := extract(strings.NewReader(raw), &out); err != nil || out.String() != "poster.example.org\nmovie.example.org\nimg.example.org\n" {
 		t.Fatal("unexpected dependency set", err, out.String())
 	}
 }

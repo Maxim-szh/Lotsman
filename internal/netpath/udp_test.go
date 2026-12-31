@@ -55,7 +55,11 @@ func TestAssociate(t *testing.T) {
 		relay.WriteTo(buf[:], addr)
 		<-done
 	}()
-	defer close(done)
+	defer func() {
+		if done != nil {
+			close(done)
+		}
+	}()
 	path, e := AlternateUDP(t.Context(), ln.Addr().String(), "", netip.MustParseAddr("1.1.1.1"))
 	if e != nil {
 		t.Fatal(e)
@@ -73,6 +77,10 @@ func TestAssociate(t *testing.T) {
 		if _, e = path.Receive(b); e != errDatagram {
 			t.Fatal("accepted incorrect header", e)
 		}
+	}
+	done <- true
+	if _, err := path.Receive(b); err != ErrControlEOF {
+		t.Fatal("missing SOCKS close", err)
 	}
 }
 func TestUDPGuard(t *testing.T) {

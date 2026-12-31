@@ -52,11 +52,22 @@ func (c *controller) timeout() time.Duration {
 func (c *controller) api(q request) any {
 	bad := map[string]bool{"invalid": true}
 	switch q.Method {
+	case "reserve", "services", "unreserve":
+		return c.services(q)
 	case "status":
 		t := c.timeout()
+		active := 0
+		if lease := c.aliasReady.Load(); lease != nil && time.Now().Before(lease.until) {
+			active = len(lease.records)
+		}
 		c.stats.Lock()
 		defer c.stats.Unlock()
 		return map[string]any{"settings": c.current(), "exit_count": len(c.extra) + 1, "dns_shared": c.sharedDNS.Load(),
+			"dns_us": c.dnsUS.Load(), "tcp_us": c.tcpUS.Load(), "tls_us": c.tlsUS.Load(),
+			"aliases_active": active, "aliases_allocated": c.aliasAllocated.Load(), "aliases_rebound": c.aliasRebound.Load(), "aliases_full": c.aliasFull.Load(), "aliases_withdrawn": c.aliasWithdrawn.Load(),
+			"udp_refused": c.udpRefused.Load(), "udp_malformed": c.udpMalformed.Load(), "udp_post_reply": c.udpPostReply.Load(),
+			"udp_control_eof": c.udpControlEOF.Load(), "udp_idle_eof": c.udpIdleEOF.Load(),
+			"udp_bind_errors": c.udpBindErr.Load(), "udp_open_errors": c.udpOpenErr.Load(), "udp_receive_errors": c.udpReceiveErr.Load(), "udp_client_errors": c.udpClientErr.Load(), "udp_refresh_errors": c.udpRefreshErr.Load(), "udp_send_errors": c.udpSendErr.Load(),
 			"quic_hints": c.quicHints.Load(), "quic_hint_errors": c.quicHintErrors.Load(), "udp_unanswered": c.udpUnanswered.Load(), "udp_sessions": c.udpSessions.Load(), "udp_tx": c.udpSent.Load(), "udp_rx": c.udpReceived.Load(), "udp_drops": c.udpDrops.Load(), "udp_errors": c.udpErrors.Load(), "assets": c.discovered.Load(), "related": c.checkedRelated.Load(), "counts": c.stats.total, "entries": len(c.stats.entries), "timeout_ms": t.Milliseconds(), "latency_ms": c.stats.latency.Milliseconds(), "persistent": c.persistHistory, "save_error": c.stats.persistError, "transport": c.transport, "version": version}
 	case "preview", "apply":
 		if !q.options.valid() || q.Exit < 0 || q.Exit > len(c.extra)+1 {
@@ -155,7 +166,7 @@ func command(path, method string) error {
 		method = "status"
 	}
 	var q request
-	if method != "status" {
+	if method != "status" && method != "services" {
 		if err := json.NewDecoder(io.LimitReader(os.Stdin, 1024)).Decode(&q); err != nil {
 			return err
 		}
@@ -171,7 +182,7 @@ func command(path, method string) error {
 		return err
 	}
 	var data json.RawMessage
-	if err = json.NewDecoder(io.LimitReader(conn, 8192)).Decode(&data); err != nil {
+	if err = json.NewDecoder(io.LimitReader(conn, 256<<10)).Decode(&data); err != nil {
 		return err
 	}
 	if metrics {
@@ -230,7 +241,7 @@ func (c *controller) loadPolicy(path string) error {
 	c.settings.Store(&o)
 	return nil
 }
-func writePolicy(path string, o options) error {
+func writePolicy(path string, o any) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".profile-*")
 	if err != nil {
 		return err
@@ -248,6 +259,10 @@ func writePolicy(path string, o options) error {
 
 func (c *controller) invalidate(h string) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.invalidateLocked(h)
+}
+func (c *controller) invalidateLocked(h string) {
 	keep := c.queue[:0]
 	for _, k := range c.queue {
 		if strings.HasPrefix(k, h+"|") {
@@ -261,5 +276,4 @@ func (c *controller) invalidate(h string) {
 	}
 	c.queue = keep
 	c.forgetLocked(h)
-	c.mu.Unlock()
 }

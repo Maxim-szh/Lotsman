@@ -7,16 +7,21 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"time"
 )
 
 // PacketPath is one connected UDP flow. Only one reader and one writer
 // may run concurrently. No destination is taken from client payloads.
 type PacketPath struct {
-	data    net.Conn
-	control net.Conn
-	header  [10]byte
+	controlEOF atomic.Bool
+	data       net.Conn
+	control    net.Conn
+	header     [10]byte
 }
+
+// ErrControlEOF signals a clean close of the SOCKS5 control stream.
+var ErrControlEOF = errors.New("SOCKS control stream ended")
 
 var errDatagram = errors.New("invalid UDP path")
 
@@ -48,7 +53,14 @@ func AlternateUDP(ctx context.Context, socks, device string, ip netip.Addr) (*Pa
 		ctl.Close()
 		return nil, err
 	}
-	go func() { var b [1]byte; _, _ = ctl.Read(b[:]); p.Close() }()
+	go func() {
+		var b [1]byte
+		n, e := ctl.Read(b[:])
+		if n == 0 && errors.Is(e, io.EOF) {
+			p.controlEOF.Store(true)
+		}
+		p.Close()
+	}()
 	return p, nil
 }
 
@@ -116,6 +128,9 @@ func (p *PacketPath) Send(b []byte) error {
 }
 func (p *PacketPath) Receive(buf []byte) ([]byte, error) {
 	n, err := p.data.Read(buf)
+	if errors.Is(err, net.ErrClosed) && p.controlEOF.Load() {
+		return nil, ErrControlEOF
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -130,3 +145,6 @@ func (p *PacketPath) Receive(buf []byte) ([]byte, error) {
 	}
 	return buf[10:n], nil
 }
+
+// InvalidDatagram reports framing failures without exposing a datagram.
+func InvalidDatagram(err error) bool { return errors.Is(err, errDatagram) }

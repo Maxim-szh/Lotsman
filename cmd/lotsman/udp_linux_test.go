@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"example.org/lotsman/internal/netpath"
 	"net"
 	"net/netip"
 	"os"
@@ -73,7 +74,18 @@ func (l *loopLink) Close() { close(l.closed) }
 
 // Invoked only inside the verified network namespace.
 func testRelay(t *testing.T) {
+	testRelayAt(t, ip)
+	testRelayAt(t, netip.MustParseAddr("198.19.255.1"))
+}
+func testRelayAt(t *testing.T, destination netip.Addr) {
 	c, client := relayFixture(t)
+	if destination != ip {
+		if err := c.configureQUIC(aliasConfig("example.com=" + destination.String() + "@" + ip.String())); err != nil {
+			t.Fatal(err)
+		}
+		c.noteDNS("example.com", []netip.Addr{ip})
+		c.noteDNS("other.example.org", []netip.Addr{ip})
+	}
 	other := netip.MustParseAddr("10.0.0.3")
 	unselected := netip.MustParseAddr("10.0.0.4")
 	ctx, cancel := context.WithCancel(t.Context())
@@ -99,14 +111,14 @@ func testRelay(t *testing.T) {
 	}
 	defer applyLease(netip.Addr{}, c.quicSet, true)
 	dial := func(client netip.Addr) *net.UDPConn {
-		s, err := net.DialUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(client, 0)), net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 443)))
+		s, err := net.DialUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(client, 0)), net.UDPAddrFromAddrPort(netip.AddrPortFrom(destination, 443)))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return s
 	}
 	// A non-QUIC datagram to the same address must still reach its original socket.
-	plain, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(ip, 443)))
+	plain, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(netip.AddrPortFrom(destination, 443)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,4 +195,54 @@ func TestUnansweredUDP(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+type controlEnd struct{ *loopLink }
+
+func (l controlEnd) Receive(b []byte) ([]byte, error) {
+	v, ok := <-l.data
+	if !ok {
+		return nil, netpath.ErrControlEOF
+	}
+	return b[:copy(b, v)], nil
+}
+
+type discardReply struct{}
+
+func (discardReply) WriteToUDPAddrPort(b []byte, _ netip.AddrPort) (int, error) { return len(b), nil }
+
+func TestControlClose(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reply   bool
+		elapsed time.Duration
+		idle    bool
+	}{
+		{"before-reply", false, time.Second, false},
+		{"active", true, time.Second, false},
+		{"idle", true, 12 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _ := relayFixture(t)
+				link := controlEnd{&loopLink{make(chan []byte, 1), make(chan struct{})}}
+				q := make(chan []byte, 1)
+				done := make(chan error, 1)
+				go func() {
+					done <- c.udpSession(t.Context(), udpTuple{dest: netip.AddrPortFrom(ip, 443)}, q, discardReply{}, func(context.Context, netip.Addr) (packetLink, error) { return link, nil })
+				}()
+				if tc.reply {
+					q <- []byte{1}
+				}
+				synctest.Wait()
+				time.Sleep(tc.elapsed)
+				// End the receive side independently from the local Close.
+				close(link.data)
+				err := <-done
+				if (err == nil) != tc.idle || c.udpControlEOF.Load() != 1 || (c.udpIdleEOF.Load() == 1) != tc.idle {
+					t.Fatal("wrong close classification", err)
+				}
+			})
+		})
+	}
 }

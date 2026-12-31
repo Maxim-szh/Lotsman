@@ -275,10 +275,19 @@ func TestChunkedCut(t *testing.T) {
 }
 
 func TestRecheckRotatedSet(t *testing.T) {
+	t.Run("transparent", func(t *testing.T) { checkRotatedSet(t, false) })
+	t.Run("connect-new-address", func(t *testing.T) { checkRotatedSet(t, true) })
+}
+func checkRotatedSet(t *testing.T, connect bool) {
 	c := fixture(t)
 	h := "example.com"
 	other := netip.MustParseAddr("8.8.8.8")
-	c.lookup = func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{ip, other}, nil }
+	c.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		if connect {
+			return []netip.Addr{other}, nil
+		}
+		return []netip.Addr{ip, other}, nil
+	}
 	c.direct = func(dest netip.Addr) gate.Dial {
 		return func(context.Context) (net.Conn, error) {
 			if dest == ip {
@@ -305,7 +314,12 @@ func TestRecheckRotatedSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := c.openPinned(t.Context(), h, ip, ips, r)
+	var conn net.Conn
+	if connect {
+		conn, err = c.openConnect(t.Context(), h, ips, r)
+	} else {
+		conn, err = c.openPinned(t.Context(), h, ip, ips, r)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

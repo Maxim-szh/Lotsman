@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -28,7 +29,10 @@ func (c *controller) compare(ctx context.Context, h string, ips []netip.Addr) (n
 	for _, ip := range ips {
 		go func() {
 			start := time.Now()
-			ok, f := c.check(ctx, h, c.direct(ip))
+			ok, f := c.check(context.WithValue(ctx, phaseKey{}, c), h, c.direct(ip))
+			if ctx.Err() == nil && (ok || f == gate.ConnectTimeout || f == gate.EarlyReset) {
+				c.quality.Note(h, ip, ok)
+			}
 			if ok && ctx.Err() == nil {
 				c.stats.sample(time.Since(start))
 			}
@@ -53,7 +57,7 @@ func (c *controller) compare(ctx context.Context, h string, ips []netip.Addr) (n
 	}
 	return netip.Addr{}, vote
 }
-func (c *controller) choose(ips []netip.Addr, preferred *atomic.Pointer[netip.Addr]) gate.Dial {
+func (c *controller) choose(h string, ips []netip.Addr, preferred *atomic.Pointer[netip.Addr]) gate.Dial {
 	return func(ctx context.Context) (net.Conn, error) {
 		list := slices.Clone(ips)
 		if p := preferred.Load(); p != nil {
@@ -61,14 +65,25 @@ func (c *controller) choose(ips []netip.Addr, preferred *atomic.Pointer[netip.Ad
 				list[0], list[j] = list[j], list[0]
 			}
 		}
-		return c.dialFirst(ctx, list, 250*time.Millisecond)
+		c.quality.Order(h, list)
+		if len(list) > 0 {
+			if conn := pending(ctx).take(list[0]); conn != nil {
+				return conn, nil
+			}
+		}
+		return c.dialHost(ctx, h, list, 250*time.Millisecond)
 	}
 }
 func (c *controller) observe(h string, backup bool, dial gate.Dial) gate.Dial {
+	return c.observePinned(h, backup, dial, netip.Addr{})
+}
+func (c *controller) observePinned(h string, backup bool, dial gate.Dial, original netip.Addr) gate.Dial {
 	return func(ctx context.Context) (net.Conn, error) {
 		conn, err := dial(ctx)
 		c.stats.update(h, func(e *evidence, n *counts) {
 			if err != nil {
+				e.Healthy = ""
+				e.HealthyUntil = 0
 				n.Failed++
 				e.Route = "failed"
 				return
@@ -89,11 +104,23 @@ func (c *controller) observe(h string, backup bool, dial gate.Dial) gate.Dial {
 			idle = 8 * time.Second
 			if c.current().Profile == "fast" {
 				idle = min(idle, max(3*time.Second, 10*c.stats.fastBase()))
+				if c.releaseStalled && c.stats.fastBase() <= 250*time.Millisecond {
+					idle = 2 * time.Second
+				}
 			}
 		}
-		return &observed{Conn: conn, idle: idle, note: func(size int64, end error) {
+		var ready func() bool
+		if c.releaseStalled && !backup && original.IsValid() {
+			started := time.Now().Unix()
+			ready = func() bool { return c.canRetry(h, original, started) }
+		}
+		return &observed{Conn: conn, idle: idle, ready: ready, note: func(size int64, end error) {
 			repeat := false
 			c.stats.update(h, func(e *evidence, n *counts) {
+				if !backup && (errors.Is(end, syscall.ECONNRESET) || errors.Is(end, syscall.ETIMEDOUT) || size < 4096) {
+					e.Healthy = ""
+					e.HealthyUntil = 0
+				}
 				if (errors.Is(end, syscall.ECONNRESET) || errors.Is(end, syscall.ETIMEDOUT)) && size >= 4096 && size <= 65536 {
 					kb := size / 1024
 					n.Cuts++
@@ -122,13 +149,27 @@ func (c *controller) observe(h string, backup bool, dial gate.Dial) gate.Dial {
 					}
 				}
 			})
+			if !backup && (errors.Is(end, syscall.ETIMEDOUT) || errors.Is(end, syscall.ECONNRESET)) {
+				c.mu.Lock()
+				for key, r := range c.cache {
+					if strings.HasPrefix(key, h+"|") {
+						r.ForgetDirect()
+					}
+				}
+				c.mu.Unlock()
+			}
 			if repeat {
 				c.invalidate(h)
 			}
 			if repeat || errors.Is(end, syscall.ETIMEDOUT) || errors.Is(end, syscall.ECONNRESET) {
-				if c.cut && !backup && size >= 12000 && size <= 65536 {
+				if c.cut && !backup && size <= 65536 {
 					if peer, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
-						c.queueCut(h, peer.AddrPort().Addr().Unmap())
+						ip := peer.AddrPort().Addr().Unmap()
+						if size < 12000 {
+							c.earlyReset(h, ip)
+						} else {
+							c.queuePinnedCut(h, ip, original)
+						}
 					}
 				}
 			}
@@ -161,4 +202,24 @@ func mergeFailure(a, b gate.Failure) gate.Failure {
 		return gate.MixedTransport
 	}
 	return gate.Inconclusive
+}
+
+// Only a completed third comparison for this destination can release a read.
+// No buffered application request is ever sent to another connection.
+func (c *controller) canRetry(h string, pin netip.Addr, started int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.excluded(h) || c.protectedIP(pin) {
+		return false
+	}
+	e := c.stats.get(h)
+	if e.Confirmed == "" || e.Expires <= time.Now().Unix() || e.CutTime < started || !recentCut(e.CutTime) || e.Cuts < 2 || e.LastBackup || e.Reason != "body_cutoff" {
+		return false
+	}
+	for k, r := range c.cache {
+		if strings.HasPrefix(k, h+"|"+pin.String()+"|") && e.Confirmed == keyOf(c.routeScope+"|"+k) && r.BackupActive() {
+			return true
+		}
+	}
+	return false
 }

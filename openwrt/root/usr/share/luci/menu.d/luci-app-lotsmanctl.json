@@ -1,8 +1,0 @@
-{
- "admin/services/lotsmanctl": {
-   "title":"Лоцман · Контроллер",
-   "order":90,
-   "action":{"type":"view","path":"lotsmanctl"},
-   "depends":{"acl":["luci-app-lotsmanctl"]}
- }
-}

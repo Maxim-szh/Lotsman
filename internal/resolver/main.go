@@ -30,9 +30,12 @@ var label = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 type names map[string]bool
 type resolver struct {
-	denyPath string
-	routes   atomic.Pointer[snapshot]
-	real     bool
+	selector  *selector
+	legacyTTL bool
+	quality   *Quality
+	denyPath  string
+	routes    atomic.Pointer[snapshot]
+	real      bool
 
 	path    string
 	clients []*http.Client
@@ -211,19 +214,24 @@ func (s *resolver) resolve(ctx context.Context, q *dns.Msg) *dns.Msg {
 	for i := range s.clients {
 		go func() { ch <- s.doh(ctx, i, query, wire) }()
 	}
+	if question.Qtype == dns.TypeA && s.selector != nil && host == s.selector.host {
+		r := s.selector.pick(ctx, q, ch, len(s.clients))
+		if r != nil {
+			r.Id = q.Id
+			capTTL(r, 30)
+		}
+		return r
+	}
 	for range s.clients {
 		select {
 		case r := <-ch:
 			if r != nil {
 				r.Id = q.Id
-				for _, rr := range r.Answer {
-					h := rr.Header()
-					switch h.Rrtype {
-					case dns.TypeA, dns.TypeAAAA, dns.TypeHTTPS, dns.TypeSVCB, dns.TypeCNAME:
-						if h.Ttl > 30 {
-							h.Ttl = 30
-						}
-					}
+				if s.legacyTTL {
+					capTTL(r, 30)
+				}
+				if question.Qtype == dns.TypeA {
+					s.quality.orderAnswer(host, r)
 				}
 				return r
 			}
@@ -262,6 +270,8 @@ func (s *resolver) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 func run(args []string) error {
 	flags := flag.NewFlagSet("resolver", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
+	qualityHost := flags.String("quality-host", "", "exact hostname for IPv4 TCP/443 selection")
+	legacyTTL := flags.Bool("legacy-ttl", false, "keep the previous 30 second TTL cap")
 	denyPath := flags.String("direct-file", "", "protected DNS suffixes, one per line")
 	real := flags.Bool("real", false, "use upstream addresses for every name, without FakeIP")
 	dir := flags.String("dir", "./config", "config directory")
@@ -278,30 +288,12 @@ func run(args []string) error {
 	if err != nil || listen.Port() == 0 || listen == endpoint {
 		return invalid
 	}
-	b, err := os.ReadFile(*dir + "/upstreams")
+	s, err := loadResolver(*dir, *denyPath, *real, endpoint)
 	if err != nil {
 		return err
 	}
-	cfg := strings.Fields(string(b))
-	if len(cfg) != 4 {
-		return invalid
-	}
-	for _, ip := range cfg[2:] {
-		if !public(net.ParseIP(ip)) {
-			return invalid
-		}
-	}
-	s := &resolver{denyPath: *denyPath, real: *real, path: *dir + "/domains", fake: endpoint.String(), limit: make(chan struct{}, 64)}
-	for _, raw := range cfg[:2] {
-		u, err := url.Parse(raw)
-		if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Path != "/dns-query" || u.RawQuery != "" || u.Fragment != "" || u.Hostname() == "" {
-			return invalid
-		}
-		s.clients = append(s.clients, client(u, cfg[2:]))
-		s.urls = append(s.urls, raw)
-	}
-	if s.reload() != nil {
-		return invalid
+	if err := Configure(s, nil, *qualityHost, *legacyTTL); err != nil {
+		return err
 	}
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
@@ -323,4 +315,122 @@ func Main(args []string) {
 		os.Stderr.WriteString("Check config, endpoints and listener availability.\n")
 		os.Exit(1)
 	}
+}
+
+func loadResolver(dir, denyPath string, real bool, endpoint netip.AddrPort) (*resolver, error) {
+	b, err := os.ReadFile(dir + "/upstreams")
+	if err != nil {
+		return nil, err
+	}
+	cfg := strings.Fields(string(b))
+	if len(cfg) != 4 {
+		return nil, invalid
+	}
+	for _, ip := range cfg[2:] {
+		if !public(net.ParseIP(ip)) {
+			return nil, invalid
+		}
+	}
+	s := &resolver{denyPath: denyPath, real: real, path: dir + "/domains", fake: endpoint.String(), limit: make(chan struct{}, 64)}
+	for _, raw := range cfg[:2] {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || u.Path != "/dns-query" || u.RawQuery != "" || u.Fragment != "" || u.Hostname() == "" {
+			return nil, invalid
+		}
+		s.clients = append(s.clients, client(u, cfg[2:]))
+		s.urls = append(s.urls, raw)
+	}
+	if s.reload() != nil {
+		return nil, invalid
+	}
+
+	return s, nil
+}
+
+// RealLookup reuses the DoH implementation without another listener or FakeIP.
+func RealLookup(dir string) (func(context.Context, string, string) ([]netip.Addr, error), error) {
+	lookup, _, err := SharedLookup(dir)
+	return lookup, err
+}
+
+// SharedLookup shares the DoH connections and concurrency budget between
+// ordinary DNS and verification. The lookup never sees synthetic answers.
+func SharedLookup(dir string) (func(context.Context, string, string) ([]netip.Addr, error), dns.Handler, error) {
+	s, err := loadResolver(dir, "", true, netip.AddrPort{})
+	if err != nil {
+		return nil, nil, err
+	}
+	return func(ctx context.Context, network, name string) ([]netip.Addr, error) {
+		if network != "ip4" || !dns.IsFqdn(name) {
+			return nil, invalid
+		}
+		select {
+		case s.limit <- struct{}{}:
+			defer func() { <-s.limit }()
+		default:
+			return nil, invalid
+		}
+		child, cancel := context.WithCancel(ctx)
+		defer cancel()
+		q := new(dns.Msg).SetQuestion(name, dns.TypeA)
+		return addresses(name, s.resolve(child, q))
+	}, s, nil
+}
+func addresses(name string, r *dns.Msg) ([]netip.Addr, error) {
+	if r == nil || r.Rcode != dns.RcodeSuccess || r.Truncated || len(r.Answer) > 64 {
+		return nil, invalid
+	}
+	for range 12 {
+		next := ""
+		var out []netip.Addr
+		for _, rr := range r.Answer {
+			if rr.Header().Class != dns.ClassINET || !strings.EqualFold(rr.Header().Name, name) {
+				continue
+			}
+			switch v := rr.(type) {
+			case *dns.CNAME:
+				if next != "" {
+					return nil, invalid
+				}
+				next = v.Target
+			case *dns.A:
+				ip, ok := netip.AddrFromSlice(v.A.To4())
+				if !ok || !public(v.A) {
+					return nil, invalid
+				}
+				out = append(out, ip)
+			}
+		}
+		if next == "" && len(out) > 0 {
+			return out, nil
+		}
+		if next == "" || len(out) > 0 {
+			return nil, invalid
+		}
+		name = next
+	}
+	return nil, invalid
+}
+
+// Configure applies shared settings before starting either DNS listener.
+func Configure(handler dns.Handler, q *Quality, qualityHost string, legacyTTL bool) error {
+	s, ok := handler.(*resolver)
+	if !ok {
+		return invalid
+	}
+	s.quality = q
+	s.legacyTTL = legacyTTL
+	if qualityHost != "" {
+		h := strings.ToLower(strings.TrimSuffix(qualityHost, "."))
+		if len(h) > 253 || !strings.Contains(h, ".") || reserved(h) || net.ParseIP(h) != nil {
+			return invalid
+		}
+		for _, part := range strings.Split(h, ".") {
+			if !label.MatchString(part) {
+				return invalid
+			}
+		}
+		s.selector = newSelector(h)
+	}
+	return nil
 }

@@ -16,18 +16,22 @@ import (
 )
 
 type evidence struct {
-	LastProbe  int64  `json:"-"`
-	CutTime    int64  `json:"-"`
-	Confirmed  string `json:",omitempty"`
-	Expires    int64  `json:",omitempty"`
-	LastBackup bool
-	Seen       int64
-	Score      int
-	Reason     string
-	Route      string
-	DecisionMS int64
-	LastKB     int64
-	Cuts       int
+	Healthy      string `json:",omitempty"`
+	HealthyUntil int64  `json:",omitempty"`
+	Service      string `json:",omitempty"`
+	LastEarly    int64  `json:"-"`
+	LastProbe    int64  `json:"-"`
+	CutTime      int64  `json:"-"`
+	Confirmed    string `json:",omitempty"`
+	Expires      int64  `json:",omitempty"`
+	LastBackup   bool
+	Seen         int64
+	Score        int
+	Reason       string
+	Route        string
+	DecisionMS   int64
+	LastKB       int64
+	Cuts         int
 }
 type counts struct {
 	DNSRechecks, DNSRecovered, BodyIdle, BodyReset, BodyVerified, BodyUnconfirmed uint64
@@ -51,7 +55,12 @@ type history struct {
 func keyOf(h string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(h))) }
 func (m *history) prune(now time.Time) {
 	for id, e := range m.entries {
-		if e.Seen < now.Add(-7*24*time.Hour).Unix() || e.Seen > now.Unix()+60 {
+		if e.Expires <= now.Unix() && e.Service != "" {
+			e.Service = ""
+			m.entries[id] = e
+			m.dirty = true
+		}
+		if (max(e.HealthyUntil, e.Expires) <= now.Unix() && e.Seen < now.Add(-7*24*time.Hour).Unix()) || e.Seen > now.Unix()+60 {
 			delete(m.entries, id)
 			m.dirty = true
 		}
@@ -68,7 +77,7 @@ func (m *history) update(h string, fn func(*evidence, *counts)) {
 	if !found && len(m.entries) >= 512 {
 		var oldest string
 		for k, v := range m.entries {
-			if oldest == "" || v.Seen < m.entries[oldest].Seen {
+			if oldest == "" || max(v.Seen, v.Expires) < max(m.entries[oldest].Seen, m.entries[oldest].Expires) {
 				oldest = k
 			}
 		}
@@ -83,7 +92,7 @@ func (m *history) get(h string) evidence {
 	m.Lock()
 	defer m.Unlock()
 	e := m.entries[keyOf(h)]
-	if time.Since(time.Unix(e.Seen, 0)) > 7*24*time.Hour {
+	if max(e.HealthyUntil, e.Expires) <= time.Now().Unix() && time.Since(time.Unix(e.Seen, 0)) > 7*24*time.Hour {
 		return evidence{}
 	}
 	return e
@@ -218,6 +227,7 @@ func (m *history) save(path string) (err error) {
 
 // Count encrypted inbound bytes without retaining payload or replaying writes.
 type observed struct {
+	ready func() bool
 	net.Conn
 	received int64
 	idle     time.Duration
@@ -227,11 +237,43 @@ type observed struct {
 
 func (o *observed) Read(p []byte) (int, error) {
 	var timer *time.Timer
-	if o.idle > 0 && o.received >= 12000 && o.received <= 65536 {
+	var done chan struct{}
+	if o.idle > 0 && (o.received == 0 || o.received >= 12000 && o.received <= 65536) {
 		size := o.received
-		timer = time.AfterFunc(o.idle, func() { o.once.Do(func() { o.note(size, syscall.ETIMEDOUT) }) })
+		if o.ready != nil && size >= 12000 {
+			done = make(chan struct{})
+		}
+		timer = time.AfterFunc(o.idle, func() {
+			o.once.Do(func() {
+				o.note(size, syscall.ETIMEDOUT)
+				if done == nil {
+					return
+				}
+				tick := time.NewTicker(250 * time.Millisecond)
+				defer tick.Stop()
+				for range 64 {
+					select {
+					case <-done:
+						return
+					case <-tick.C:
+					}
+					if o.ready() {
+						select {
+						case <-done:
+							return
+						default:
+							o.Conn.Close()
+							return
+						}
+					}
+				}
+			})
+		})
 	}
 	n, err := o.Conn.Read(p)
+	if done != nil {
+		close(done)
+	}
 	if timer != nil {
 		timer.Stop()
 	}
