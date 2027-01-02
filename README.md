@@ -38,7 +38,7 @@ go run ./cmd/assets < examples/page.html
 static.example.org
 media.example.org
 ```
-
+ 
 Для сборки под Linux ARM64 и проверки локального DNS следуйте [инструкции по установке и откату](docs/setup.md).
 
 ## Подключение VPN
